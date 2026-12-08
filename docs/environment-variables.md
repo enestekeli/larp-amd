@@ -129,3 +129,9 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_PIPELINE_BACKGROUND_THREADS` | `<1..32>` | `2` | With `LARP_PIPELINE_HOLD=drawn`: the workers that make the rest in the background once the game has its input. One more worker makes only what the game waits for; the others end. |
 | `LARP_FREE_IDLE_TABLES` | `0`/`off` to disable (takes effect on restart) | on | At a command list reset, lets go the list's copy of a persistent descriptor table that no bind built for 16 resets (about half a second); a later bind builds it again, as after every reset. Without it every list keeps a copy of every persistent table it ever bound, and memory grows into new areas. |
 | `LARP_ZERO_VIEW_PADDING` | `0`/`off` to disable (takes effect on restart) | on | Sets the padding words of the game's placed shader resource and unordered access view descriptions to 0 (the game passes them from its stack with stale values). Without it almost every such view is a new shape: the 4,194,304 shapes fill in about 30 minutes, and every view after that goes into a table that never shrinks (about 150 MB a minute). |
+
+### Optional RDNA3 memory profile
+
+`LARP_MEMORY_PROFILE=rdna3-12gb` enables a conservative local-memory margin and a smaller idle texture reserve during sustained host RAM or shared-GPU pressure. It samples Windows physical/commit headroom and the DXGI non-local segment alongside the existing card budget. The default remains unchanged. Required resources still follow native LARP behavior; this does not implement XMEM page migration or guarantee a hard VRAM cap. Use the same settings for A/B benchmark runs.
+
+Design references: XMEM `b2c61bcc49fdd8c687300132c1274f8cd0d06b9e` (`um/residency.rs`, bounded reserve), and legacy Victory `6099db6a6cc3e1e05300537b79c2d6cd2b091097` (`residency.rs`, dual-segment pressure). This is an adaptation to LARP's native pager and allocator, not a verbatim transplant.

@@ -111,29 +111,24 @@ pub(crate) struct Figures {
     pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
+    policy: crate::memory_policy::Policy,
 }
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// it, at least 256 MiB (the optional memory profile reserves more).
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        self.policy.target(self.budget)
     }
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between 256 MiB and 1 GiB by default.
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        self.policy.reserve(self.budget)
     }
 }
-
-/// The least margin between the budget and the target.
-const MARGIN_LEAST: u64 = 256 << 20;
-/// The bounds of [`Figures::reserve`].
-const RESERVE_LEAST: u64 = 256 << 20;
-const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -145,27 +140,45 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    placed_since: u64,
+    pressure: crate::memory_policy::Pressure,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed_since: 0, pressure: crate::memory_policy::Pressure { host: false, shared: false } });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
 fn look() -> (Option<Figures>, u64) {
-    let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    look_locked(&mut l)
+}
+
+fn look_locked(l: &mut Look) -> (Option<Figures>, u64) {
+    let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    let memory = crate::host::host().and_then(|h| h.video_memory());
+    let enabled = crate::memory_policy::enabled();
+    if enabled {
+        let (physical, commit) = crate::memory_policy::host_headroom();
+        let pressure = l.pressure.update(physical, commit, memory.map(|[_, _, b, u]| (b, u)));
+        if pressure != l.pressure {
+            tracing::info!(?pressure, ?physical, ?commit, "RDNA3 memory pressure changed");
+        }
+        l.pressure = pressure;
+    }
+    let policy = crate::memory_policy::Policy { enabled, pressure: l.pressure };
+    l.figures = memory.map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
+        policy,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed_since = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -230,7 +243,7 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    crate::memory_policy::can_admit(f.used, grown, bytes, f.target())
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -240,10 +253,14 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    // A sample reset and every admission share this lock: concurrent callers
+    // cannot both spend the same budget headroom.
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (Some(f), _) = look_locked(&mut l) else { return true };
+    let limit = if f.policy.enabled { f.policy.placement_limit(f.budget) } else { f.budget / 10 * 8 };
+    let may = crate::memory_policy::can_admit(f.used, l.placed_since, bytes, limit);
     if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+        l.placed_since += bytes;
     }
     may
 }
@@ -275,8 +292,6 @@ pub(crate) fn share_pool() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;

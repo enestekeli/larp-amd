@@ -30,6 +30,7 @@ mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod memory_policy;
 mod hostmem;
 mod poolheap;
 pub mod heapfeed;
