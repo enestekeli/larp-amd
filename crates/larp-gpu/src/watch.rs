@@ -17,7 +17,7 @@
 //! A system call writing into a guarded block fails (none is known to).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -39,6 +39,7 @@ struct Journal {
     /// from the journal, without another kernel call.
     ahead: Vec<(usize, usize)>,
     ahead_index: AheadIndex,
+    coverage_changed: bool,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
@@ -137,6 +138,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_index: AheadIndex { prefix: Vec::new() },
+    coverage_changed: false,
     ahead_asked: 0,
     kept: false,
 });
@@ -149,6 +151,237 @@ static ANSWER_HITS: AtomicU64 = AtomicU64::new(0);
 static ANSWER_MISSES: AtomicU64 = AtomicU64::new(0);
 
 type Answer = (u64, Vec<(usize, u64)>);
+/// Bounded atomic mirror of the journal. The BTreeMap remains authoritative
+/// on misses, oversized ranges or contention. No raw pointers, reclamation,
+/// or unbounded retry loops are needed. Entries are never evicted: once a
+/// probe chain is full, a missing key on that chain always falls back.
+const STAMP_SLOTS: usize = 1 << 19;
+const STAMP_PROBES: usize = 16;
+const COVERAGE_SLOTS: usize = 8192;
+const ATOMIC_QUERY_PAGES: usize = 256;
+
+#[derive(Default)]
+struct PageStamp {
+    key: AtomicUsize,
+    version: AtomicU64,
+}
+
+#[derive(Default)]
+struct AtomicRange {
+    first: AtomicUsize,
+    end: AtomicUsize,
+}
+
+struct AtomicJournal {
+    pages: Box<[PageStamp]>,
+    coverage: Box<[AtomicRange]>,
+    count: AtomicUsize,
+    asked: AtomicU64,
+    valid: AtomicBool,
+}
+
+impl AtomicJournal {
+    fn new(pages: usize, coverage: usize) -> Self {
+        assert!(pages.is_power_of_two());
+        Self {
+            pages: (0..pages).map(|_| PageStamp::default()).collect(),
+            coverage: (0..coverage).map(|_| AtomicRange::default()).collect(),
+            count: AtomicUsize::new(0),
+            asked: AtomicU64::new(0),
+            valid: AtomicBool::new(true),
+        }
+    }
+
+    fn probes(&self, page: usize) -> impl Iterator<Item = &PageStamp> {
+        let mask = self.pages.len() - 1;
+        let mut hash = page as u64;
+        hash ^= hash >> 30;
+        hash = hash.wrapping_mul(0xbf58476d1ce4e5b9);
+        hash ^= hash >> 27;
+        hash = hash.wrapping_mul(0x94d049bb133111eb);
+        hash ^= hash >> 31;
+        let first = hash as usize & mask;
+        (0..STAMP_PROBES.min(self.pages.len())).map(move |n| &self.pages[(first + n) & mask])
+    }
+
+    // Only the serialized journal writer calls this; the global epoch
+    // is odd until all entries and coverage metadata are published.
+    fn record(&self, page: usize, version: u64) {
+        let Some(key) = page.checked_add(1) else { return };
+        for slot in self.probes(page) {
+            let old = slot.key.load(Ordering::SeqCst);
+            if old == 0 || old == key {
+                slot.version.store(version, Ordering::SeqCst);
+                slot.key.store(key, Ordering::SeqCst);
+                return;
+            }
+        }
+    }
+
+    // None means that the probe chain was exhausted: never confuse a
+    // dropped insertion with a page that has never been written.
+    fn stamp(&self, page: usize) -> Option<u64> {
+        let key = page.checked_add(1)?;
+        for slot in self.probes(page) {
+            match slot.key.load(Ordering::SeqCst) {
+                0 => return Some(0),
+                found if found == key => return Some(slot.version.load(Ordering::SeqCst)),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn publish_coverage(&self, index: &AheadIndex) {
+        if index.prefix.len() > self.coverage.len() {
+            self.count.store(usize::MAX, Ordering::SeqCst);
+            return;
+        }
+        for (slot, &(first, end)) in self.coverage.iter().zip(&index.prefix) {
+            slot.first.store(first, Ordering::SeqCst);
+            slot.end.store(end, Ordering::SeqCst);
+        }
+        self.count.store(index.prefix.len(), Ordering::SeqCst);
+    }
+
+    // None: use the original locked path. Some(false): definitely uncovered.
+    fn holds(&self, first: usize, last: usize) -> Option<bool> {
+        let mut hi = self.count.load(Ordering::SeqCst);
+        if hi > self.coverage.len() {
+            return None;
+        }
+        let mut lo = 0;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.coverage[mid].first.load(Ordering::SeqCst) <= first {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(lo != 0 && last <= self.coverage[lo - 1].end.load(Ordering::SeqCst))
+    }
+
+    fn answer(&self, first: usize, last: usize, epoch: &AtomicU64) -> Option<Option<Answer>> {
+        if last < first || last - first > ATOMIC_QUERY_PAGES {
+            return None;
+        }
+        let before = epoch.load(Ordering::SeqCst);
+        if before & 1 != 0 || !self.valid.load(Ordering::SeqCst) {
+            return None;
+        }
+        let answer = if self.holds(first, last)? {
+            let asked = self.asked.load(Ordering::SeqCst);
+            let mut written = Vec::new();
+            for page in first..last {
+                let version = self.stamp(page)?;
+                if version != 0 {
+                    written.push((page, version));
+                }
+            }
+            Some((asked, written))
+        } else {
+            None
+        };
+        // All payload accesses and the epoch are sequentially consistent.
+        // A reader overlapping any writer either sees the old complete
+        // generation or rejects the sample; mixed generations cannot pass.
+        (epoch.load(Ordering::SeqCst) == before && self.valid.load(Ordering::SeqCst)).then_some(answer)
+    }
+}
+
+fn atomic_journal() -> Option<&'static AtomicJournal> {
+    static MIRROR: std::sync::OnceLock<Option<AtomicJournal>> = std::sync::OnceLock::new();
+    MIRROR.get_or_init(|| std::env::var("LARP_JOURNAL_ATOMIC").is_ok_and(|v| v.trim() == "1")
+        .then(|| AtomicJournal::new(STAMP_SLOTS, COVERAGE_SLOTS))).as_ref()
+}
+
+static ATOMIC_ANSWERS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn atomic_journal_stats() -> Option<[u64; 3]> {
+    atomic_journal().map(|_| ATOMIC_ANSWERS.each_ref().map(|n| n.swap(0, Ordering::Relaxed)))
+}
+
+fn record_stamp(written: &mut BTreeMap<usize, u64>, mirror: Option<&AtomicJournal>, page: usize, version: u64) {
+    let _ = written.insert(page, version);
+    if let Some(mirror) = mirror {
+        mirror.record(page, version);
+    }
+}
+
+#[cfg(test)]
+mod atomic_journal_tests {
+    use super::*;
+
+    fn index(ranges: &[(usize, usize)]) -> AheadIndex {
+        let mut index = AheadIndex { prefix: Vec::new() };
+        index.rebuild(ranges);
+        index
+    }
+
+    #[test]
+    fn new_queries_match_versions_and_coverage() {
+        let mirror = AtomicJournal::new(128, 8);
+        let epoch = AtomicU64::new(2);
+        mirror.publish_coverage(&index(&[(0, 5), (3, 9)]));
+        mirror.asked.store(12, Ordering::SeqCst);
+        mirror.record(3, 4);
+        mirror.record(4, 12);
+        assert_eq!(mirror.answer(2, 5, &epoch), Some(Some((12, vec![(3, 4), (4, 12)]))));
+        assert_eq!(mirror.answer(0, 9, &epoch), Some(None));
+        assert_eq!(mirror.answer(5, 8, &epoch), Some(Some((12, vec![]))));
+        epoch.store(3, Ordering::SeqCst);
+        assert_eq!(mirror.answer(2, 5, &epoch), None);
+        mirror.record(3, 13);
+        mirror.asked.store(13, Ordering::SeqCst);
+        epoch.store(4, Ordering::SeqCst);
+        assert_eq!(mirror.answer(3, 4, &epoch), Some(Some((13, vec![(3, 13)]))));
+    }
+
+    #[test]
+    fn saturation_and_oversized_coverage_fall_back() {
+        let mirror = AtomicJournal::new(2, 1);
+        let epoch = AtomicU64::new(0);
+        mirror.publish_coverage(&index(&[(0, 10)]));
+        mirror.record(0, 1);
+        mirror.record(1, 2);
+        mirror.record(2, 3);
+        assert_eq!(mirror.stamp(0), Some(1));
+        assert_eq!(mirror.stamp(1), Some(2));
+        assert_eq!(mirror.answer(2, 3, &epoch), None);
+        mirror.publish_coverage(&index(&[(0, 5), (7, 9)]));
+        assert_eq!(mirror.answer(0, 1, &epoch), None);
+        mirror.publish_coverage(&index(&[(0, 10)]));
+        assert!(mirror.answer(0, 1, &epoch).is_some());
+        mirror.valid.store(false, Ordering::SeqCst);
+        assert_eq!(mirror.answer(0, 1, &epoch), None);
+    }
+
+    #[test]
+    fn concurrent_publication_never_returns_mixed_generations() {
+        let mirror = AtomicJournal::new(32, 2);
+        let epoch = AtomicU64::new(0);
+        mirror.publish_coverage(&index(&[(0, 2)]));
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                for _ in 0..20_000 {
+                    if let Some(Some((asked, pages))) = mirror.answer(0, 2, &epoch) {
+                        assert!(asked == 0 && pages.is_empty() || pages == vec![(0, asked), (1, asked)]);
+                    }
+                }
+            });
+            for version in 1..10_000 {
+                epoch.fetch_add(1, Ordering::SeqCst);
+                mirror.record(0, version);
+                mirror.record(1, version);
+                mirror.asked.store(version, Ordering::SeqCst);
+                epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            reader.join().unwrap();
+        });
+    }
+}
+
 const ANSWER_CACHE_SLOTS: usize = 8;
 const ANSWER_CACHE_PAGES: usize = 128;
 
@@ -187,6 +420,15 @@ pub(crate) fn answer_cache_stats() -> Option<[u64; 2]> {
 /// changing the journal. The cache owns its vectors, never journal pointers.
 /// On a miss the original shared lock remains authoritative.
 fn covered_answer(first: usize, last: usize) -> Option<Answer> {
+    if let Some(mirror) = atomic_journal() {
+        match mirror.answer(first, last, &JOURNAL_EPOCH) {
+            Some(answer) => {
+                ATOMIC_ANSWERS[usize::from(answer.is_none())].fetch_add(1, Ordering::Relaxed);
+                return answer;
+            }
+            None => { ATOMIC_ANSWERS[2].fetch_add(1, Ordering::Relaxed); }
+        }
+    }
     let enabled = answer_cache_enabled();
     if enabled {
         let epoch = JOURNAL_EPOCH.load(Ordering::Acquire);
@@ -299,6 +541,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     j.ahead_asked = j.asked;
     j.ahead.clear();
     j.ahead_index.clear();
+    j.coverage_changed = true;
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -315,6 +558,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         i = k;
     }
     j.ahead_index.rebuild(&j.ahead);
+    j.coverage_changed = true;
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
 }
@@ -353,6 +597,7 @@ pub(crate) fn ask_ahead_done() {
     if !j.kept {
         j.ahead.clear();
         j.ahead_index.clear();
+        j.coverage_changed = true;
     }
 }
 
@@ -408,6 +653,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         }
     }
     j.ahead_index.rebuild(&j.ahead);
+    j.coverage_changed = true;
     j.kept = !j.ahead.is_empty();
     KEPT.store(j.kept, Ordering::Release);
     #[cfg(feature = "diagnostics")]
@@ -497,6 +743,7 @@ pub(crate) fn ask_once_end() {
         KEPT.store(false, Ordering::Release);
         j.ahead.clear();
         j.ahead_index.clear();
+        j.coverage_changed = true;
     }
 }
 
@@ -514,8 +761,9 @@ pub(crate) fn wrote(at: usize, len: usize) {
     j.asked += 1;
     let now = j.asked;
     j.ahead_asked = now;
+    let mirror = atomic_journal();
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+        record_stamp(&mut j.written, mirror, page, now);
     }
 }
 
@@ -576,13 +824,14 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         slow(started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
+    let mirror = atomic_journal();
     let Journal { found, written, .. } = j;
     let mut last_page = usize::MAX;
     for &at in &found[..count] {
         let page = at / PAGE;
         if page != last_page {
             last_page = page;
-            written.insert(page, now);
+            record_stamp(written, mirror, page, now);
         }
     }
     true
@@ -674,17 +923,18 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     j.asked += 1;
     let now = j.asked;
+    let mirror = atomic_journal();
     let Journal { found, written, .. } = j;
     let mut last_page = usize::MAX;
     for &at in &found[..count] {
         let page = at / PAGE;
         if page != last_page {
             last_page = page;
-            written.insert(page, now);
+            record_stamp(written, mirror, page, now);
         }
     }
     for page in guarded {
-        written.insert(page, now);
+        record_stamp(written, mirror, page, now);
     }
     Some((
         now,
@@ -820,8 +1070,21 @@ impl std::ops::DerefMut for JournalWrite {
 
 impl Drop for JournalWrite {
     fn drop(&mut self) {
+        if let Some(mirror) = atomic_journal() {
+            if std::thread::panicking() {
+                // A reset might have been interrupted. Never use a
+                // potentially incomplete atomic mirror after unwind.
+                mirror.valid.store(false, Ordering::SeqCst);
+            } else {
+                if self.0.coverage_changed {
+                    mirror.publish_coverage(&self.0.ahead_index);
+                    self.0.coverage_changed = false;
+                }
+                mirror.asked.store(self.0.ahead_asked, Ordering::SeqCst);
+            }
+        }
         if self.1 {
-            JOURNAL_EPOCH.fetch_add(1, Ordering::Release);
+            JOURNAL_EPOCH.fetch_add(1, Ordering::SeqCst);
         }
     }
 }
@@ -844,9 +1107,9 @@ fn journal_write() -> JournalWrite {
         }
     };
     crate::stall::took(1);
-    let cached = answer_cache_enabled();
+    let cached = answer_cache_enabled() || atomic_journal().is_some();
     if cached {
-        JOURNAL_EPOCH.fetch_add(1, Ordering::AcqRel);
+        JOURNAL_EPOCH.fetch_add(1, Ordering::SeqCst);
     }
     JournalWrite(g, cached)
 }
