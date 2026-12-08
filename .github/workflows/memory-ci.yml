@@ -73,3 +73,5 @@ jobs:
         run: cargo test --locked -p larp-gpu --lib async_sender_tests
       - name: Atomic write-watch journal regressions
         run: cargo test --locked -p larp-gpu --lib atomic_journal_tests
+      - name: Ready texture notification regressions
+        run: cargo test --locked -p larp-gpu --lib pending_texture_tests
