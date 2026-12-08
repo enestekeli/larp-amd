@@ -2202,17 +2202,21 @@ pub fn defer_pixel_discards() -> bool {
 /// on an RX 7800 XT, so it stays a short list.
 pub fn heap_nonuniform_programs() -> Vec<u64> {
     const RDNA2: &[u64] = &[0x3e28_ebd6_128b_d351];
-    let host = || {
-        if HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
-            && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            RDNA2.to_vec()
-        } else {
-            Vec::new()
-        }
-    };
-    let value = std::env::var("LARP_HEAP_NONUNIFORM").unwrap_or_default();
-    parse_heap_nonuniform(&value, host(), RDNA2)
+    heap_nonuniform_list(RDNA2).to_vec()
+}
+
+/// Parse the launch setting once for each possible host default. The host
+/// can be identified after tooling starts; do not freeze the first vendor.
+fn heap_nonuniform_list(forced: &[u64]) -> &'static [u64] {
+    static LISTS: std::sync::OnceLock<[Vec<u64>; 2]> = std::sync::OnceLock::new();
+    let lists = LISTS.get_or_init(|| {
+        let value = std::env::var("LARP_HEAP_NONUNIFORM").unwrap_or_default();
+        [parse_heap_nonuniform(&value, Vec::new(), forced),
+         parse_heap_nonuniform(&value, forced.to_vec(), forced)]
+    });
+    let rdna2 = HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+        && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed);
+    &lists[usize::from(rdna2)]
 }
 
 /// [`heap_nonuniform_programs`] of the value `value`, with `host` the host's default list and
@@ -2280,7 +2284,7 @@ mod heap_nonuniform_tests {
 /// [`heap_nonuniform_programs`].
 pub(super) fn heap_nonuniform_here() -> bool {
     let hash = super::by_hash::current_hash();
-    hash != 0 && heap_nonuniform_programs().contains(&hash)
+    hash != 0 && heap_nonuniform_list(&[0x3e28_ebd6_128b_d351]).contains(&hash)
 }
 
 /// Whether the program is being lowered with console lanes in pairs ([`with_lane_pairs`]),

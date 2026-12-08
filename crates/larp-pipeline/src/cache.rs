@@ -55,6 +55,12 @@ impl Cache {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
             return Ok(path);
         }
+        // Keep disk hits lock-free. On a miss, coalesce same-key work and
+        // check again after waiting: another worker may have published it.
+        let _miss = miss_lock(&key);
+        if path.is_file() {
+            return Ok(path);
+        }
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
@@ -73,7 +79,13 @@ impl Cache {
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
-        published?;
+        // A different process can publish the same deterministic key first.
+        // Its complete entry is valid even if our rename lost the race.
+        if let Err(e) = published {
+            if !path.is_file() {
+                return Err(e.into());
+            }
+        }
         Ok(path)
     }
 }
@@ -83,4 +95,56 @@ fn tempfile_in(dir: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     dir.join(format!(".tmp-{}-{n}", std::process::id()))
+}
+
+
+/// A bounded set of miss locks, shared by all cache instances. Unrelated
+/// keys normally convert independently; no per-key state survives a miss.
+/// A converter must not recursively enter this cache while converting.
+fn miss_lock(key: &CacheKey) -> std::sync::MutexGuard<'static, ()> {
+    static LOCKS: [std::sync::Mutex<()>; 256] =
+        [const { std::sync::Mutex::new(()) }; 256];
+    LOCKS[usize::from(key.0.as_bytes()[0])]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod parallel_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counting(AtomicUsize);
+
+    impl Converter for Counting {
+        fn id(&self) -> &'static str { "parallel-test" }
+        fn version(&self) -> u32 { 1 }
+        fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Ok(input.to_vec())
+        }
+    }
+
+    #[test]
+    fn concurrent_misses_publish_one_conversion() {
+        let root = std::env::temp_dir().join(format!("larp-parallel-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = Cache::open(&root).unwrap();
+        let converter = Counting(AtomicUsize::new(0));
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let path = cache.get_or_convert(&converter, b"shader").unwrap();
+                    assert_eq!(std::fs::read(path).unwrap(), b"shader");
+                });
+            }
+        });
+        assert_eq!(converter.0.load(Ordering::Relaxed), 1);
+        assert!(cache.get_or_convert(&converter, b"different").is_ok());
+        assert_eq!(converter.0.load(Ordering::Relaxed), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

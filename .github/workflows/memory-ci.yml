@@ -27,3 +27,10 @@ jobs:
         run: cargo test --locked -p larp-gpu --lib kept_cap_tests
       - name: Pager stream-budget regression
         run: cargo test --locked -p larp-gpu --lib auto_stream_budget
+      - name: Parallel shader cache regression
+        run: cargo test --locked -p larp-pipeline --lib parallel_cache_tests
+      - name: AMD shader selection regressions
+        run: |
+          cargo test --locked -p larp-shader --lib heap_nonuniform_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-shader --lib no_live_quads_tests

@@ -604,11 +604,14 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     let h = by_hash::hash(c);
     let takes = no_live_quads().takes(lower::host_is_amd(), h)
         || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(h));
-    if takes && !structure::live_quad_sources(p).is_empty() {
+    // Only inspect the mask graph once. Most successful programs on the
+    // default path need no extra traversal at all.
+    let has_live = takes.then(|| !structure::live_quad_sources(p).is_empty());
+    if has_live == Some(true) {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
-        Err(e) if !structure::live_quad_sources(p).is_empty() => {
+        Err(e) if has_live.unwrap_or_else(|| !structure::live_quad_sources(p).is_empty()) => {
             FELL_BACK.with(|f| f.set(Some(e)));
             structure::without_live_quads(|| translate_structured(c, native, p))
         }
