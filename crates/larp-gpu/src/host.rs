@@ -3543,6 +3543,9 @@ struct CardPlan {
     ranges: Vec<CardRange>,
     /// The compare, run after the submission's lists.
     check: Option<ID3D12CommandList>,
+    /// Opt-in: the sender records and closes the reserved compare list
+    /// before submitting it. The plan still owns the allocator/list pair.
+    check_record: Option<CompareRecord>,
     /// The copies whose card side was brought up to date, alive until the
     /// submission has run.
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
@@ -4390,6 +4393,149 @@ impl FencePlan {
     }
 }
 
+/// Off-line compare recording is deliberately disabled during GPU timestamp
+/// profiling: the existing cardzones layer stack belongs to the title thread.
+fn off_line_compare() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| sender_enabled()
+        && !larp_tracy::ON && !crate::cardzones::times()
+        && std::env::var("LARP_OFF_LINE").is_ok_and(|s| s.trim() == "1"))
+}
+
+static OFF_LINE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+struct CompareDispatch {
+    buffer: ID3D12Resource,
+    before: ID3D12Resource,
+    constants: [u32; 6],
+}
+
+struct FetchDispatch {
+    buffer: ID3D12Resource,
+    constants: [u32; 8],
+    groups: u32,
+}
+
+struct FetchRecord {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    table: ID3D12Resource,
+    fetched: ID3D12Resource,
+    dispatches: Vec<FetchDispatch>,
+}
+
+/// A closed-list owner reserves the allocator and result offsets before
+/// handing this recording packet to the sender. Only owned COM handles and
+/// copied constants cross the thread boundary: the sender never accesses
+/// CARD_WORK or mutates a shadow's tracking state.
+struct CompareRecord {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    differs: ID3D12Resource,
+    dispatches: Vec<CompareDispatch>,
+    fetch: Option<FetchRecord>,
+}
+
+impl CompareRecord {
+    fn take(work: &CardWork, plan: &mut CardPlan, allocator: &ID3D12CommandAllocator,
+        list: &ID3D12GraphicsCommandList, flown: bool) -> Self {
+        let dispatches = plan.ranges.iter().filter(|r| r.compared).filter_map(|r| {
+            let (_, before, size) = r.shadow.card_sides()?;
+            Some(CompareDispatch {
+                buffer: r.shadow.buffer.clone(),
+                before: before?,
+                constants: [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if flown { 2 } else { 1 }],
+            })
+        }).collect();
+        let fetch = if flown && let Some(inflight) = &work.inflight {
+            let mut every = true;
+            let mut dispatches = Vec::new();
+            for r in plan.ranges.iter().filter(|r| r.compared) {
+                let Some((_, Some(_), size)) = r.shadow.card_sides() else {
+                    every = false;
+                    continue;
+                };
+                let groups = r.span.pieces.clamp(1, 65535);
+                dispatches.push(FetchDispatch {
+                    buffer: r.shadow.buffer.clone(),
+                    constants: [r.span.first, r.span.skew, size as u32, r.span.pieces,
+                        r.at * 4, inflight.landed, inflight.fetched.2, groups],
+                    groups,
+                });
+            }
+            plan.inflight = every;
+            plan.inflight_landed = inflight.landed;
+            Some(FetchRecord {
+                root: inflight.root.clone(), pso: inflight.pso.clone(),
+                table: inflight.table.0.clone(), fetched: inflight.fetched.0.clone(), dispatches,
+            })
+        } else {
+            None
+        };
+        Self { allocator: allocator.clone(), list: list.clone(), root: work.root.clone(),
+            pso: work.pso.clone(), differs: work.differs.0.clone(), dispatches, fetch }
+    }
+
+    fn record(&self) -> windows::core::Result<()> {
+        let started = std::time::Instant::now();
+        let list = &self.list;
+        let barrier = || D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        // SAFETY: the reserved pair has finished its last flight and is
+        // owned by this plan; no other thread records or resets it. All
+        // resources and constants were captured under CARD_WORK.
+        unsafe {
+            self.allocator.Reset()?;
+            list.Reset(&self.allocator, None)?;
+            list.ResourceBarrier(&[barrier()]);
+            list.SetComputeRootSignature(&self.root);
+            list.SetPipelineState(&self.pso);
+            list.SetComputeRootUnorderedAccessView(3, self.differs.GetGPUVirtualAddress());
+            for d in &self.dispatches {
+                list.SetComputeRoot32BitConstants(0, 6, d.constants.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, d.buffer.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(2, d.before.GetGPUVirtualAddress());
+                list.Dispatch(d.constants[3], 1, 1);
+                CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(fetch) = &self.fetch {
+                list.ResourceBarrier(&[barrier()]);
+                list.SetComputeRootSignature(&fetch.root);
+                list.SetPipelineState(&fetch.pso);
+                list.SetComputeRootUnorderedAccessView(2, self.differs.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(3, fetch.table.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, fetch.fetched.GetGPUVirtualAddress());
+                for d in &fetch.dispatches {
+                    list.SetComputeRoot32BitConstants(0, 8, d.constants.as_ptr().cast(), 0);
+                    list.SetComputeRootShaderResourceView(1, d.buffer.GetGPUVirtualAddress());
+                    list.Dispatch(d.groups, 1, 1);
+                }
+            }
+            list.Close()?;
+        }
+        OFF_LINE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        OFF_LINE_STATS[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+fn record_and_send(host: &Host, compare: Option<CompareRecord>, submitted: &mut [u64; 2],
+    queue: usize, lists: &[Option<ID3D12CommandList>], ends: &[usize]) -> SendResult {
+    if let Some(packet) = compare {
+        packet.record()?;
+    }
+    host.send_late_groups(submitted, queue, lists, ends)
+}
+
 fn publish_before_send() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| sender_enabled()
@@ -4419,6 +4565,7 @@ struct SendReceipt {
 }
 
 struct SendJob {
+    compare: Option<CompareRecord>,
     submitted: [u64; 2],
     queue: usize,
     lists: Vec<Option<ID3D12CommandList>>,
@@ -4463,9 +4610,9 @@ fn sender_thread() -> Option<&'static std::sync::mpsc::SyncSender<SendJob>> {
                 let Some(host) = host() else {
                     fail(format_args!("submission sender has no host"));
                 };
-                let SendJob { mut submitted, queue, lists, ends, done } = job;
+                let SendJob { compare, mut submitted, queue, lists, ends, done } = job;
                 let started = std::time::Instant::now();
-                let result = host.send_late_groups(&mut submitted, queue, &lists, &ends);
+                let result = record_and_send(host, compare, &mut submitted, queue, &lists, &ends);
                 let sent_at = crate::cardzones::sent_at();
                 SENDER_STATS[0].fetch_add(1, Ordering::Relaxed);
                 SENDER_STATS[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -6383,6 +6530,10 @@ fn relay_hand_back(back: &[Declared]) {
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
+    if off_line_compare() {
+        let [jobs, record_us] = OFF_LINE_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+        tracing::debug!(jobs, record_us, "submission sender: off-line compare recording");
+    }
     if prepare_outside_lock() {
         let [jobs, prepare_us] = PREPARE_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         tracing::debug!(jobs, prepare_us, "submission preparation: detached recording inventory outside submission lock");
@@ -8204,7 +8355,7 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, runs: &[&HostList], flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, runs: &[&HostList], flown: bool, defer_compare: bool) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy.
@@ -8419,6 +8570,7 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
+            check_record: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).chain(held).collect(),
             lists: used,
             sent_as,
@@ -8462,6 +8614,13 @@ impl Host {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
+            if defer_compare {
+                let packet = CompareRecord::take(work, &mut plan, allocator, list, flown);
+                // Cast obtains a COM interface, not a GPU submission.
+                plan.check = Some(list.cast().unwrap_or_else(|e|
+                    fail(format_args!("compare list interface could not be obtained ({e})"))));
+                plan.check_record = Some(packet);
+            } else {
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
             // compare's own root signature.
@@ -8537,6 +8696,7 @@ impl Host {
             match recorded {
                 Ok(list) => plan.check = Some(list),
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+            }
             }
             plan.lists.push((true, check));
         }
@@ -10360,7 +10520,7 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let card = self.card_before(runs, flown);
+        let mut card = self.card_before(runs, flown, late && !own && off_line_compare());
         // Where the card's compare list goes: it is sent in an ExecuteCommandLists call of its
         // own (below). Promoted to COPY_DEST by an earlier list of the same call, a buffer it
         // reads as a root SRV is in an invalid state (debug layer id 538), which removes the
@@ -10392,26 +10552,27 @@ impl Host {
             // while the driver consumes the already-closed lists. No
             // next title submission can start until this one is published.
             let mut receipt = None;
+            let compare = card.as_mut().and_then(|c| c.check_record.take());
             let ticket = if !own && sender_enabled() {
                 if let Some(sender) = sender_thread() {
                     let (done, rx) = std::sync::mpsc::channel();
-                    let job = SendJob { submitted: *submitted, queue, lists, ends, done };
+                    let job = SendJob { compare, submitted: *submitted, queue, lists, ends, done };
                     match sender.send(job) {
                         Ok(()) => Some(SenderTicket(Some(rx))),
                         Err(e) => {
                             let job = e.0;
-                            let result = self.send_late_groups(&mut submitted, queue, &job.lists, &job.ends);
+                            let result = record_and_send(self, job.compare, &mut submitted, queue, &job.lists, &job.ends);
                             receipt = Some(SendReceipt { submitted: *submitted, result, sent_at: crate::cardzones::sent_at() });
                             None
                         }
                     }
                 } else {
-                    let result = self.send_late_groups(&mut submitted, queue, &lists, &ends);
+                    let result = record_and_send(self, compare, &mut submitted, queue, &lists, &ends);
                     receipt = Some(SendReceipt { submitted: *submitted, result, sent_at: crate::cardzones::sent_at() });
                     None
                 }
             } else {
-                let result = self.send_late_groups(&mut submitted, queue, &lists, &ends);
+                let result = record_and_send(self, compare, &mut submitted, queue, &lists, &ends);
                 receipt = Some(SendReceipt { submitted: *submitted, result, sent_at: crate::cardzones::sent_at() });
                 None
             };
