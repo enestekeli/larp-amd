@@ -48,3 +48,5 @@ jobs:
         run: cargo test --locked -p larp-shader --lib
       - name: Allocator idle cache regression
         run: cargo test --locked -p larp-gpu --lib allocator_cache_tests
+      - name: Write-watch coverage index regression
+        run: cargo test --locked -p larp-gpu --lib ahead_index_tests

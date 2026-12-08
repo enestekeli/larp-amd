@@ -38,6 +38,7 @@ struct Journal {
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
     ahead: Vec<(usize, usize)>,
+    ahead_index: AheadIndex,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
@@ -45,11 +46,41 @@ struct Journal {
     kept: bool,
 }
 
+/// Sorted starts and the greatest end of any original range up to that
+/// start. A query is covered only if one original range contains it;
+/// adjacent or overlapping ranges are NOT joined.
+struct AheadIndex {
+    prefix: Vec<(usize, usize)>,
+}
+
+impl AheadIndex {
+    fn rebuild(&mut self, ranges: &[(usize, usize)]) {
+        self.prefix.clear();
+        self.prefix.extend_from_slice(ranges);
+        self.prefix.sort_unstable();
+        let mut greatest = 0;
+        for (_, end) in &mut self.prefix {
+            greatest = greatest.max(*end);
+            *end = greatest;
+        }
+    }
+
+    fn holds(&self, first: usize, last: usize) -> bool {
+        let n = self.prefix.partition_point(|&(start, _)| start <= first);
+        n != 0 && last <= self.prefix[n - 1].1
+    }
+
+    fn clear(&mut self) {
+        self.prefix.clear();
+    }
+}
+
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
+    ahead_index: AheadIndex { prefix: Vec::new() },
     ahead_asked: 0,
     kept: false,
 });
@@ -111,6 +142,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     j.asked += 1;
     j.ahead_asked = j.asked;
     j.ahead.clear();
+    j.ahead_index.clear();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -126,6 +158,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         ask_run(j, &pieces[i..k]);
         i = k;
     }
+    j.ahead_index.rebuild(&j.ahead);
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
 }
@@ -163,6 +196,7 @@ pub(crate) fn ask_ahead_done() {
     let mut j = journal_write();
     if !j.kept {
         j.ahead.clear();
+        j.ahead_index.clear();
     }
 }
 
@@ -212,10 +246,21 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             j.ahead.push((first, last));
         }
     }
+    j.ahead_index.rebuild(&j.ahead);
     j.kept = !j.ahead.is_empty();
     KEPT.store(j.kept, Ordering::Release);
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
+}
+
+/// Ends a submission-wide asking even if preparing the submission
+/// unwinds. Created and dropped under the host submission lock.
+pub(crate) struct AskScope;
+
+impl Drop for AskScope {
+    fn drop(&mut self) {
+        ask_once_end();
+    }
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -229,6 +274,7 @@ pub(crate) fn ask_once_end() {
         j.kept = false;
         KEPT.store(false, Ordering::Release);
         j.ahead.clear();
+        j.ahead_index.clear();
     }
 }
 
@@ -328,9 +374,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    j.ahead_index.holds(first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -348,7 +392,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
-        if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        if j.ahead_index.holds(first, last) {
             return Some((
                 j.ahead_asked,
                 j.written
@@ -361,7 +405,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if j.ahead_index.holds(first, last) {
         return Some((
             j.ahead_asked,
             j.written
@@ -1780,5 +1824,30 @@ pub(crate) mod calls {
             total as f64 / frames,
             words.join("; "),
         );
+    }
+}
+
+#[cfg(test)]
+mod ahead_index_tests {
+    use super::AheadIndex;
+
+    #[test]
+    fn indexed_coverage_matches_original_containment() {
+        let ranges = [(40, 50), (10, 30), (20, 35), (10, 12), (35, 40), (2, 4), (10, 30)];
+        let mut index = AheadIndex { prefix: Vec::new() };
+        for n in 0..=ranges.len() {
+            let original = &ranges[..n];
+            index.rebuild(original);
+            for first in 0..=55 {
+                for last in first..=55 {
+                    let expected = original.iter().any(|&(a, b)| a <= first && last <= b);
+                    assert_eq!(index.holds(first, last), expected, "{n} {first} {last}");
+                }
+            }
+        }
+        assert!(!index.holds(10, 35));
+        assert!(!index.holds(35, 50));
+        index.clear();
+        assert!(!index.holds(10, 11));
     }
 }
