@@ -4576,6 +4576,91 @@ fn publish_before_send() -> bool {
         && std::env::var("LARP_SUBMIT_PUBLISH").is_ok_and(|s| s.trim() == "1"))
 }
 
+/// In this mode the sender acknowledges the published flight itself.
+/// State-dependent preparation still waits for the preceding reservation
+/// to be physically sent, but its owner need not join the driver call.
+fn independent_sender() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| publish_before_send()
+        && std::env::var("LARP_SUBMIT_ASYNC").is_ok_and(|s| s.trim() == "1"))
+}
+
+static PUBLISHED_SEND: AtomicU64 = AtomicU64::new(0);
+static SEND_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+static ASYNC_SEND_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// With the submission lock held, no next reservation may use the queue
+/// or the signalled counters until its predecessor has been confirmed.
+/// External present/readback paths also wait for an already-published send.
+fn wait_published_send() {
+    if !independent_sender() || PUBLISHED_SEND.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let mut guard = line();
+    while PUBLISHED_SEND.load(Ordering::Acquire) != 0 {
+        guard = SEND_CHANGED.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    ASYNC_SEND_STATS[1].fetch_add(1, Ordering::Relaxed);
+    ASYNC_SEND_STATS[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Cannot abandon a sender job whose lists have been handed over. The
+/// caller disarms this guard only after publishing the actual flight.
+struct PublicationTicket(bool);
+
+impl PublicationTicket {
+    fn publish(mut self, number: u64) {
+        // Called with LINE held, after the flight and all its writes enter it.
+        if number == 0 || PUBLISHED_SEND.compare_exchange(0, number, Ordering::Release, Ordering::Relaxed).is_err() {
+            fail(format_args!("overlapping independent sender reservations"));
+        }
+        self.0 = false;
+        SEND_CHANGED.notify_all();
+    }
+}
+
+impl Drop for PublicationTicket {
+    fn drop(&mut self) {
+        if self.0 {
+            fail(format_args!("independent sender job abandoned before flight publication"));
+        }
+    }
+}
+
+enum PendingSend {
+    Caller(SenderTicket, FencePlan),
+    Worker(PublicationTicket),
+}
+
+/// A worker can complete the D3D12 call before the caller finishes
+/// publishing metadata. It never waits for publication under QUEUE_ORDER
+/// or the submission lock; LINE's condition variable releases LINE.
+fn acknowledge_worker(host: &Host, number: u64, plan: FencePlan, receipt: SendReceipt) {
+    let sent_at = verify_send(plan, receipt);
+    {
+        let mut guard = line();
+        while PUBLISHED_SEND.load(Ordering::Acquire) != number {
+            guard = SEND_CHANGED.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    host.card_sent(plan.queue);
+    let mut guard = line();
+    let Some(flight) = guard.line.iter_mut().find_map(|item| match item {
+        Late::Run(f) if f.number == number && !f.ready => Some(f),
+        _ => None,
+    }) else {
+        fail(format_args!("independent sender could not find its unready flight"));
+    };
+    flight.sent_at = sent_at;
+    flight.ready = true;
+    PUBLISHED_SEND.store(0, Ordering::Release);
+    ASYNC_SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
+    drop(guard);
+    SEND_CHANGED.notify_all();
+    RELAY_MOVED.notify_one();
+}
+
 fn verify_send(plan: FencePlan, receipt: SendReceipt) -> crate::cardzones::Sending {
     let (marks, last) = receipt.result.unwrap_or_else(|e|
         fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")));
@@ -4604,12 +4689,17 @@ struct SendJob {
     queue: usize,
     lists: Vec<Option<ID3D12CommandList>>,
     ends: Vec<usize>,
-    done: std::sync::mpsc::Sender<SendReceipt>,
+    completion: SendCompletion,
 }
 
-// D3D12 command lists are closed and free-threaded. The submission lock
-// held by the caller prevents another title submission from resetting
-// them or publishing another fence value during the handoff.
+enum SendCompletion {
+    Caller(std::sync::mpsc::Sender<SendReceipt>),
+    Worker(u64, FencePlan),
+}
+
+// SAFETY: closed or exclusively reserved D3D12 objects are free-threaded.
+// The flight owns their lifetimes. The submission lock or publication
+// gate serializes reservations until the worker acknowledges the send.
 unsafe impl Send for SendJob {}
 
 struct SenderTicket(Option<std::sync::mpsc::Receiver<SendReceipt>>);
@@ -4644,14 +4734,20 @@ fn sender_thread() -> Option<&'static std::sync::mpsc::SyncSender<SendJob>> {
                 let Some(host) = host() else {
                     fail(format_args!("submission sender has no host"));
                 };
-                let SendJob { compare, mut submitted, queue, lists, ends, done } = job;
+                let SendJob { compare, mut submitted, queue, lists, ends, completion } = job;
                 let started = std::time::Instant::now();
                 let result = record_and_send(host, compare, &mut submitted, queue, &lists, &ends);
                 let sent_at = crate::cardzones::sent_at();
                 SENDER_STATS[0].fetch_add(1, Ordering::Relaxed);
                 SENDER_STATS[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-                if done.send(SendReceipt { submitted, result, sent_at }).is_err() {
-                    fail(format_args!("submission sender lost its flight owner"));
+                let receipt = SendReceipt { submitted, result, sent_at };
+                match completion {
+                    SendCompletion::Caller(done) => {
+                        if done.send(receipt).is_err() {
+                            fail(format_args!("submission sender lost its flight owner"));
+                        }
+                    }
+                    SendCompletion::Worker(number, plan) => acknowledge_worker(host, number, plan, receipt),
                 }
             }
         }).ok().map(|_| tx)
@@ -4700,7 +4796,7 @@ mod sender_plan_tests {
 /// wait for.
 struct Sent {
     /// When prepublished, the caller must acknowledge the sender before landing.
-    pending: Option<(SenderTicket, FencePlan)>,
+    pending: Option<PendingSend>,
     /// Its number among the submissions started.
     number: u64,
     /// The host queue its lists went to (`crate::queues`), and the value
@@ -6564,6 +6660,10 @@ fn relay_hand_back(back: &[Declared]) {
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
+    if independent_sender() {
+        let [acks, waits, wait_us] = ASYNC_SEND_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+        tracing::debug!(acks, waits, wait_us, "independent sender: acknowledgements and publication gate waits");
+    }
     if off_line_compare() {
         let [jobs, record_us] = OFF_LINE_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         tracing::debug!(jobs, record_us, "submission sender: off-line compare recording");
@@ -8841,6 +8941,7 @@ impl Host {
         // SAFETY: D3D12 objects and an event handle, used under the lock.
         unsafe impl Send for Own {}
         static OWN: Mutex<Option<Own>> = Mutex::new(None);
+        wait_published_send();
         let _zone = larp_tracy::zone!("mips: a level read back");
         let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
         if own.is_none() {
@@ -9944,7 +10045,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
-        let pending = sent.pending;
+        let mut pending = sent.pending;
         let number = sent.number;
         let limit = late_limit();
         let most = {
@@ -9987,12 +10088,16 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
+            if matches!(&pending, Some(PendingSend::Worker(_))) {
+                let Some(PendingSend::Worker(publication)) = pending.take() else { unreachable!() };
+                publication.publish(number);
+            }
             LATE_LIST_PEAK.fetch_max(*flying, Ordering::Relaxed);
             *flying >= limit
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
-        if let Some((ticket, plan)) = pending {
+        if let Some(PendingSend::Caller(ticket, plan)) = pending {
             // No line lock while joining. This caller still owns the
             // submission lock; the worker must never acquire it.
             let sent_at = verify_send(plan, join_sender(ticket));
@@ -10031,6 +10136,7 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        wait_published_send();
         // SAFETY: a closed list, our queue and the caller's fence.
         {
             let _relay_order = relay_copy_order();
@@ -10161,6 +10267,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        wait_published_send();
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -10588,10 +10695,18 @@ impl Host {
             let compare = card.as_mut().and_then(|c| c.check_record.take());
             let ticket = if !own && sender_enabled() {
                 if let Some(sender) = sender_thread() {
-                    let (done, rx) = std::sync::mpsc::channel();
-                    let job = SendJob { compare, submitted: *submitted, queue, lists, ends, done };
+                    let (completion, rx) = if independent_sender() {
+                        (SendCompletion::Worker(this_submission, plan), None)
+                    } else {
+                        let (done, rx) = std::sync::mpsc::channel();
+                        (SendCompletion::Caller(done), Some(rx))
+                    };
+                    let job = SendJob { compare, submitted: *submitted, queue, lists, ends, completion };
                     match sender.send(job) {
-                        Ok(()) => Some(SenderTicket(Some(rx))),
+                        Ok(()) => Some(match rx {
+                            Some(rx) => PendingSend::Caller(SenderTicket(Some(rx)), plan),
+                            None => PendingSend::Worker(PublicationTicket(true)),
+                        }),
                         Err(e) => {
                             let job = e.0;
                             let result = record_and_send(self, job.compare, &mut submitted, queue, &job.lists, &job.ends);
@@ -10628,10 +10743,11 @@ impl Host {
                 writes.extend(l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
             }
             let (pending, sent_at) = match ticket {
-                Some(ticket) if publish_before_send() => (Some((ticket, plan)), crate::cardzones::Sending::default()),
+                Some(pending) if publish_before_send() => (Some(pending), crate::cardzones::Sending::default()),
                 ticket => {
                     let receipt = match ticket {
-                        Some(ticket) => join_sender(ticket),
+                        Some(PendingSend::Caller(ticket, _)) => join_sender(ticket),
+                        Some(PendingSend::Worker(_)) => unreachable!("worker mode requires publication"),
                         None => receipt.expect("inline submission has a receipt"),
                     };
                     let sent_at = verify_send(plan, receipt);
@@ -14219,6 +14335,7 @@ impl Host {
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
+        wait_published_send();
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
         // SAFETY: a live resource.
