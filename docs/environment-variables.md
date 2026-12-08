@@ -157,3 +157,7 @@ Write-watch coverage now uses a sorted prefix-maximum index under the existing j
 ### Present and submission overhead
 
 `LARP_PRESENT_AHEAD_LIMIT` bounds outstanding layer-owned present copies (1–8, 0 disables; default 3 only with the RDNA3 memory profile). On reaching the limit, the present path waits for the oldest copy to land before reusing a list; it does not intentionally settle every title flight. Frame generation's separate presentation path is unchanged. Frame-event polls and already-due waits avoid zero-duration sleeps and reuse one interval sample. Submission write/range gathering uses indexed copy identities and avoids intermediate vectors while retaining original order and fence marks. The global submission lock and present's existing synchronization remain; this is not a full SUBMIT_SPLIT or PRESENT_ASIDE implementation.
+
+### Experimental early write-watch
+
+`LARP_ASK_FIRST=1` (default off) starts the write-watch kernel ask on one persistent worker alongside late submission planning, using owned ranges only. The ticket joins before any blocking/settling phase, including on unwind. Reuse is conservative: a settle or sweep, an observed landing or incomplete coverage forces the original ask. No GPU sends or fence publication move to the worker. The Foxhound full SUBMIT_SPLIT protocol additionally requires its independent relay-copy and send-publication architecture; it is not enabled by this option. Runtime A/B validation is required before enabling this on the RDNA3 profile.

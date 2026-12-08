@@ -5985,6 +5985,11 @@ fn relay_hand_back(back: &[Declared]) {
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
+    if crate::watch::ask_first_enabled() {
+        let reused = EARLY_ASK[0].swap(0, Ordering::Relaxed);
+        let retried = EARLY_ASK[1].swap(0, Ordering::Relaxed);
+        tracing::debug!(reused, retried, "early write-watch: reuse and full retry after planning");
+    }
     if !late() {
         return;
     }
@@ -9447,6 +9452,38 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        let ask_scope = crate::watch::AskScope;
+        // Start a conservative early ask beside card-order planning.
+        // The worker receives only owned address ranges, never list or
+        // COM pointers. A landing, settle, sweep or incomplete coverage
+        // invalidates reuse at the original asking point.
+        let mut early_epoch = None;
+        let early = if late && !own && crate::watch::ask_first_enabled() {
+            let epoch = {
+                let l = line();
+                (!l.settling).then(|| FINISHED.load(Ordering::Acquire))
+            };
+            epoch.and_then(|epoch| {
+                let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
+                for list in runs {
+                    for step in &list.deferred().copies {
+                        if let Step::Refresh(shadow, address, len, _) = step
+                            && !shadow.unwatched()
+                        {
+                            let end = address.saturating_add(*len);
+                            let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize)
+                                .or_insert((*address, end));
+                            *span = (span.0.min(*address), span.1.max(end));
+                        }
+                    }
+                }
+                let job = crate::watch::begin_early_ask(spans.into_values().collect())?;
+                early_epoch = Some(epoch);
+                Some(job)
+            })
+        } else {
+            None
+        };
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -9455,10 +9492,15 @@ impl Host {
         } else {
             PLANNED.with(|p| p.borrow_mut().clear());
         }
+        if let Some(early) = early {
+            early.wait();
+        }
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
+            early_epoch = None;
+            crate::watch::ask_once_end();
             if why == WHY_READ {
                 #[cfg(feature = "diagnostics")]
                 let read_settle = ReadSettle::begin(runs);
@@ -9480,12 +9522,16 @@ impl Host {
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
+            early_epoch = None;
+            crate::watch::ask_once_end();
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
             // Run sweep without draining the GPU pipeline: stage::sweep and
             // shadow::let_go_idle guard in-flight resources via IDLE_FRAMES,
             // refcounts, and deferred retirement (`retire_release`).
+            early_epoch = None;
+            crate::watch::ask_once_end();
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -9547,7 +9593,6 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
-        let ask_scope = crate::watch::AskScope;
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -9599,7 +9644,21 @@ impl Host {
                     }
                 });
                 ranges.extend(spans.values().copied());
-                crate::watch::ask_once(ranges);
+                let reuse = early_epoch.is_some_and(|epoch| {
+                    // No line lock over journal access: the relay may
+                    // itself publish writes while landing.
+                    let stable = {
+                        let l = line();
+                        !l.settling && FINISHED.load(Ordering::Acquire) == epoch
+                    };
+                    stable && crate::watch::covers_all(ranges)
+                });
+                if !reuse {
+                    crate::watch::ask_once(ranges);
+                }
+                if early_epoch.is_some() {
+                    EARLY_ASK[usize::from(!reuse)].fetch_add(1, Ordering::Relaxed);
+                }
                 // Steps planned for the card whose source the title wrote under
                 // the flights' writes: off the plan, and if that blocks the
                 // submission now, the wait it would have had before its steps
@@ -12881,6 +12940,8 @@ fn parse_present_ahead_limit(value: Option<&str>, profile: bool) -> Option<usize
         None => None,
     }
 }
+
+static EARLY_ASK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn present_ahead_limit() -> Option<usize> {
     static LIMIT: OnceLock<Option<usize>> = OnceLock::new();

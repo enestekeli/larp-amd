@@ -253,6 +253,67 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     calls::covering(&j.ahead, ranges);
 }
 
+/// Experimental early kernel ask. Keep it off until runtime A/B testing.
+pub(crate) fn ask_first_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_ASK_FIRST").is_ok_and(|s| s.trim() == "1"))
+}
+
+/// Only the submitting thread may start one, while holding the submission
+/// lock. Dropping the ticket joins the job even during unwind, before the
+/// submission's AskScope clears the journal.
+pub(crate) struct EarlyAsk(Option<std::sync::mpsc::Receiver<()>>);
+
+impl EarlyAsk {
+    pub(crate) fn wait(mut self) {
+        self.join();
+    }
+
+    fn join(&mut self) {
+        if let Some(done) = self.0.take()
+            && done.recv().is_err()
+        {
+            // A worker may have reset dirty bits before a panic. Do not
+            // continue with a possibly incomplete journal.
+            crate::host::fail(format_args!("early write-watch worker stopped"));
+        }
+    }
+}
+
+impl Drop for EarlyAsk {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+pub(crate) fn begin_early_ask(ranges: Vec<(usize, usize)>) -> Option<EarlyAsk> {
+    type Job = (Vec<(usize, usize)>, std::sync::mpsc::Sender<()>);
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Job>>> = std::sync::OnceLock::new();
+    if ranges.is_empty() {
+        return None;
+    }
+    let worker = WORKER.get_or_init(|| {
+        let (send, jobs) = std::sync::mpsc::sync_channel::<Job>(1);
+        std::thread::Builder::new().name("larp-ask-first".into()).spawn(move || {
+            for (ranges, done) in jobs {
+                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::AskOnce);
+                ask_once(&ranges);
+                let _ = done.send(());
+            }
+        }).ok().map(|_| send)
+    }).as_ref()?;
+    let (done, received) = std::sync::mpsc::channel();
+    worker.send((ranges, done)).ok()?;
+    Some(EarlyAsk(Some(received)))
+}
+
+/// Reuse an early ask only if every final refresh range was already
+/// successfully covered. Missing or guarded ranges use the original ask.
+pub(crate) fn covers_all(ranges: &[(usize, usize)]) -> bool {
+    let j = journal_read();
+    j.kept && ranges.iter().all(|&(a, b)| a >= b || j.ahead_index.holds(a / PAGE, b.div_ceil(PAGE)))
+}
+
 /// Ends a submission-wide asking even if preparing the submission
 /// unwinds. Created and dropped under the host submission lock.
 pub(crate) struct AskScope;
