@@ -4121,6 +4121,48 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
 const LATE_MOST: usize = 256;
+const LATE_MIN: usize = 64;
+
+/// Opt-in lower soft watermark; a whole submission may cross it.
+fn parse_late_limit(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| (LATE_MIN..=LATE_MOST).contains(v))
+        .unwrap_or(LATE_MOST)
+}
+
+fn late_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let value = std::env::var("LARP_LATE_LIST_LIMIT").ok();
+        parse_late_limit(value.as_deref())
+    })
+}
+
+static LATE_LIST_PEAK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static LATE_LIMIT_WAITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+mod late_limit_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_invalid_values_preserve_existing_limit() {
+        for value in [None, Some(""), Some("0"), Some("63"), Some("257"), Some("auto"), Some("-1")] {
+            assert_eq!(parse_late_limit(value), LATE_MOST);
+        }
+    }
+
+    #[test]
+    fn accepts_bounded_overrides() {
+        for value in [64, 128, 192, 256] {
+            assert_eq!(parse_late_limit(Some(&value.to_string())), value);
+        }
+        assert_eq!(parse_late_limit(Some(" 192 ")), 192);
+    }
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -6266,6 +6308,9 @@ fn late_line(frames: f64) {
     if !late() {
         return;
     }
+    let peak = LATE_LIST_PEAK.swap(0, Ordering::Relaxed);
+    let waits = LATE_LIMIT_WAITS.swap(0, Ordering::Relaxed);
+    tracing::debug!(limit = late_limit(), peak, waits, "late title submissions: observed list peak and watermark wait entries");
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::debug!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
@@ -9637,6 +9682,7 @@ impl Host {
         };
         let pending = sent.pending;
         let number = sent.number;
+        let limit = late_limit();
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -9677,7 +9723,8 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            LATE_LIST_PEAK.fetch_max(*flying, Ordering::Relaxed);
+            *flying >= limit
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -9702,7 +9749,8 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            LATE_LIMIT_WAITS.fetch_add(1, Ordering::Relaxed);
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
         }
