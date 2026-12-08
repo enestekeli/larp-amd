@@ -158,7 +158,7 @@ fn covered_answer(first: usize, last: usize) -> Option<Answer> {
                 let mut cache = cache.borrow_mut();
                 cache.retain(|entry| entry.epoch == epoch);
                 if cache.len() == ANSWER_CACHE_SLOTS {
-                    cache.pop_front();
+                    let _ = cache.pop_front();
                 }
                 cache.push_back(CachedAnswer { epoch, first, last, answer: answer.clone() });
             });
