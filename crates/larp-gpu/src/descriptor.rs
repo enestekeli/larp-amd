@@ -1103,8 +1103,51 @@ impl View {
 static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Preserve first notification order while suppressing duplicate resource
+/// notifications within one drain. A new notification after take() is
+/// retained for the next submission, even for the same resource.
+struct PendingTextures {
+    order: Vec<usize>,
+    seen: std::collections::BTreeSet<usize>,
+}
+
+impl PendingTextures {
+    const fn new() -> Self {
+        Self { order: Vec::new(), seen: std::collections::BTreeSet::new() }
+    }
+
+    fn push(&mut self, resource: usize) {
+        if self.seen.insert(resource) {
+            self.order.push(resource);
+        }
+    }
+
+    fn take(&mut self) -> Vec<usize> {
+        self.seen.clear();
+        std::mem::take(&mut self.order)
+    }
+}
+
 /// Textures given their host copy since [`make_waiting`] last ran.
-static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static MADE_LATE: std::sync::Mutex<PendingTextures> = std::sync::Mutex::new(PendingTextures::new());
+
+#[cfg(test)]
+mod pending_texture_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_order_and_new_notifications_after_drain() {
+        let mut pending = PendingTextures::new();
+        for resource in [4, 2, 4, 9, 2] {
+            pending.push(resource);
+        }
+        assert_eq!(pending.take(), vec![4, 2, 9]);
+        pending.push(4);
+        pending.push(4);
+        assert_eq!(pending.take(), vec![4]);
+        assert!(pending.take().is_empty());
+    }
+}
 
 /// Textures the title fills and has stated written whose view a slot made
 /// inside a submission's drain was found to hold, with no host copy
@@ -1206,7 +1249,7 @@ pub(crate) fn make_waiting() {
     for resource in stated {
         crate::resource::host_copy_stated(resource as This);
     }
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    let made = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()).take();
     for resource in made {
         let handles = WAITING
             .lock()
