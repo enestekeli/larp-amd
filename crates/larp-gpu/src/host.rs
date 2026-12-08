@@ -4300,6 +4300,106 @@ fn release(flight: &Flight) {
     }
 }
 
+/// Opt-in sender handoff: only closed command lists and queue metadata
+/// cross the thread boundary. The caller still owns the submission lock
+/// until the send returns and the flight is published.
+fn sender_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SUBMIT_SENDER").is_ok_and(|s| s.trim() == "1"))
+}
+
+type SendResult = windows::core::Result<(Vec<u64>, u64)>;
+
+struct SendReceipt {
+    submitted: [u64; 2],
+    result: SendResult,
+    sent_at: crate::cardzones::Sending,
+}
+
+struct SendJob {
+    submitted: [u64; 2],
+    queue: usize,
+    lists: Vec<Option<ID3D12CommandList>>,
+    ends: Vec<usize>,
+    done: std::sync::mpsc::Sender<SendReceipt>,
+}
+
+// D3D12 command lists are closed and free-threaded. The submission lock
+// held by the caller prevents another title submission from resetting
+// them or publishing another fence value during the handoff.
+unsafe impl Send for SendJob {}
+
+struct SenderTicket(Option<std::sync::mpsc::Receiver<SendReceipt>>);
+
+impl SenderTicket {
+    fn join(mut self) -> SendReceipt {
+        self.0.take().expect("sender ticket joined once").recv()
+            .unwrap_or_else(|_| fail(format_args!("submission sender stopped after accepting a job")))
+    }
+}
+
+impl Drop for SenderTicket {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            // A submitted job cannot be abandoned: its lists may be in
+            // flight without a published owner. Fail instead of unwinding
+            // past the submission lock and allowing their reuse.
+            fail(format_args!("submission sender ticket abandoned before flight publication"));
+        }
+    }
+}
+
+static SENDER_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn sender_thread() -> Option<&'static std::sync::mpsc::SyncSender<SendJob>> {
+    static SENDER: OnceLock<Option<std::sync::mpsc::SyncSender<SendJob>>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SendJob>(1);
+        std::thread::Builder::new().name("larp-submit-sender".into()).spawn(move || {
+            frame_thread();
+            for job in rx {
+                let Some(host) = host() else {
+                    fail(format_args!("submission sender has no host"));
+                };
+                let SendJob { mut submitted, queue, lists, ends, done } = job;
+                let started = std::time::Instant::now();
+                let result = host.send_late_groups(&mut submitted, queue, &lists, &ends);
+                let sent_at = crate::cardzones::sent_at();
+                SENDER_STATS[0].fetch_add(1, Ordering::Relaxed);
+                SENDER_STATS[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                if done.send(SendReceipt { submitted, result, sent_at }).is_err() {
+                    fail(format_args!("submission sender lost its flight owner"));
+                }
+            }
+        }).ok().map(|_| tx)
+    }).as_ref()
+}
+
+fn late_group_ends(mut ends: Vec<usize>, check_at: Option<usize>, count: usize) -> Vec<usize> {
+    if let Some(at) = check_at
+        && at > 0
+        && !ends.contains(&at)
+    {
+        ends.push(at);
+        ends.sort_unstable();
+    }
+    ends.retain(|&end| end < count);
+    ends
+}
+
+#[cfg(test)]
+mod sender_plan_tests {
+    use super::*;
+
+    #[test]
+    fn compare_keeps_its_own_group_and_final_signal_is_not_duplicated() {
+        assert_eq!(late_group_ends(vec![2, 6], Some(4), 6), vec![2, 4]);
+        assert_eq!(late_group_ends(vec![2, 4], Some(4), 5), vec![2, 4]);
+        assert_eq!(late_group_ends(vec![], Some(0), 1), Vec::<usize>::new());
+        assert_eq!(late_group_ends(vec![1], None, 1), Vec::<usize>::new());
+    }
+}
+
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
@@ -6066,6 +6166,10 @@ fn relay_hand_back(back: &[Declared]) {
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
+    if sender_enabled() {
+        let [jobs, sending_us, joining_us] = [0, 1, 2].map(|i| SENDER_STATS[i].swap(0, Ordering::Relaxed));
+        tracing::debug!(jobs, sending_us, joining_us, "submission sender: jobs, worker time and caller join time");
+    }
     if crate::watch::ask_first_enabled() {
         let reused = EARLY_ASK[0].swap(0, Ordering::Relaxed);
         let retried = EARLY_ASK[1].swap(0, Ordering::Relaxed);
@@ -9155,6 +9259,28 @@ impl Host {
         Ok((marks, last))
     }
 
+    /// Shared final send path for the title thread and the experimental
+    /// sender. The caller retains the submission lock in either case.
+    fn send_late_groups(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+        ends: &[usize],
+    ) -> SendResult {
+        crate::submitzones::host(|| {
+            let _order = (queue == crate::queues::COMPUTE || relay_copy_enabled()).then(|| {
+                let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                if queue == crate::queues::COMPUTE {
+                    self.behind_fetch();
+                }
+                order
+            });
+            self.behind_copies(queue);
+            self.send_groups(submitted, queue, lists, ends)
+        })
+    }
+
     /// The flights of host queue `of` the card may still be running whose
     /// fence value is above `floor`, oldest first, each with what it
     /// touches (`None`: not known), given to `f` under the line's lock,
@@ -10038,38 +10164,33 @@ impl Host {
         }
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
-            let signalled = crate::submitzones::host(|| {
-                // The compute queue's lists and the relay's fetch go to the
-                // queues one at a time ([`Host::behind_fetch`]).
-                let _order = (queue == crate::queues::COMPUTE || relay_copy_enabled()).then(|| {
-                    let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                    if queue == crate::queues::COMPUTE {
-                        self.behind_fetch();
+            let ends = late_group_ends(ends, check_at, lists.len());
+            // With the opt-in worker, gather readback/flight metadata
+            // while the driver consumes the already-closed lists. No
+            // next title submission can start until this one is published.
+            let mut receipt = None;
+            let ticket = if !own && sender_enabled() {
+                if let Some(sender) = sender_thread() {
+                    let (done, rx) = std::sync::mpsc::channel();
+                    let job = SendJob { submitted: *submitted, queue, lists, ends, done };
+                    match sender.send(job) {
+                        Ok(()) => Some(SenderTicket(Some(rx))),
+                        Err(e) => {
+                            let job = e.0;
+                            let result = self.send_late_groups(&mut submitted, queue, &job.lists, &job.ends);
+                            receipt = Some(SendReceipt { submitted: *submitted, result, sent_at: crate::cardzones::sent_at() });
+                            None
+                        }
                     }
-                    order
-                });
-                // The compare list in a call of its own (see `check_at`).
-                if let Some(at) = check_at
-                    && at > 0
-                    && !ends.contains(&at)
-                {
-                    ends.push(at);
-                    ends.sort_unstable();
+                } else {
+                    let result = self.send_late_groups(&mut submitted, queue, &lists, &ends);
+                    receipt = Some(SendReceipt { submitted: *submitted, result, sent_at: crate::cardzones::sent_at() });
+                    None
                 }
-                // A group that would end with the submission's last list
-                // is the submission itself.
-                ends.retain(|&end| end < lists.len());
-                // Behind every copy the copy queue was sent so far, whichever
-                // thread queued it: the lists may read what any of them
-                // copies.
-                self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
-            });
-            self.card_sent(queue);
-            crate::submitzones::to(crate::submitzones::Place::After);
-            let (marks, fence) = match signalled {
-                Ok(sent) => sent,
-                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
+            } else {
+                let result = self.send_late_groups(&mut submitted, queue, &lists, &ends);
+                receipt = Some(SendReceipt { submitted: *submitted, result, sent_at: crate::cardzones::sent_at() });
+                None
             };
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
@@ -10082,6 +10203,22 @@ impl Host {
                         (at, at.saturating_add(span))
                     }));
             }
+            let receipt = match ticket {
+                Some(ticket) => {
+                    let waiting = std::time::Instant::now();
+                    let receipt = ticket.join();
+                    SENDER_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    receipt
+                }
+                None => receipt.expect("inline submission has a receipt"),
+            };
+            *submitted = receipt.submitted;
+            self.card_sent(queue);
+            crate::submitzones::to(crate::submitzones::Place::After);
+            let (marks, fence) = match receipt.result {
+                Ok(sent) => sent,
+                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
+            };
             // Each write counts from the signal behind its list's group.
             let mut writes = Vec::new();
             for (l, &group) in runs.iter().zip(&groups_of) {
@@ -10103,7 +10240,7 @@ impl Host {
                 writes,
                 touch,
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
-                sent_at: crate::cardzones::sent_at(),
+                sent_at: receipt.sent_at,
             };
             working(was_working);
             return Some((submitted, sent));
