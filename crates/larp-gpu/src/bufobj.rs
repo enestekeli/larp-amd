@@ -305,6 +305,39 @@ fn meeting(map: &BTreeMap<usize, Arc<Object>>, at: usize, end: usize) -> impl It
     map.range(..end).rev().take_while(move |(_, o)| o.start + o.len > at).map(|(_, o)| o)
 }
 
+// The local fork still has a plain BTreeMap, rather than upstream's
+// ObjectsTable. Reuse a small per-thread key vector while holding the
+// existing registry write lock; preserve the existing descending order.
+fn remove_matching<T>(map: &mut BTreeMap<usize, T>, keys: impl FnOnce(&BTreeMap<usize, T>, &mut Vec<usize>)) -> Vec<T> {
+    thread_local! {
+        static MEETING_SCRATCH: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    MEETING_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        scratch.clear();
+        keys(map, &mut scratch);
+        let removed = scratch.drain(..).filter_map(|key| map.remove(&key)).collect();
+        if scratch.capacity() > 16_384 {
+            scratch.shrink_to(16_384);
+        }
+        removed
+    })
+}
+
+#[cfg(test)]
+mod object_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn removal_preserves_key_order_and_does_not_leak_keys_between_calls() {
+        let mut map = BTreeMap::from([(1, 11), (2, 22), (3, 33)]);
+        assert_eq!(remove_matching(&mut map, |_, keys| keys.extend([3, 1])), vec![33, 11]);
+        assert!(remove_matching(&mut map, |_, _| {}).is_empty());
+        assert_eq!(remove_matching(&mut map, |_, keys| keys.extend([2, 2, 99])), vec![22]);
+        assert!(map.is_empty());
+    }
+}
+
 /// The class's rule for a creation that allocated `[start, start + len)`
 /// with these bind flags and mem_flags: the heap it lies in, or why it is
 /// left out.
@@ -336,11 +369,11 @@ pub(crate) fn left_out(why: Out) {
 pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
     let stale: Vec<Arc<Object>> = {
         let mut map = objects_mut();
-        let over: Vec<usize> = meeting(&map, object.start, object.start + object.len)
-            .filter(|o| !Arc::ptr_eq(o, object))
-            .map(|o| o.start)
-            .collect();
-        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
+        let stale = remove_matching(&mut map, |map, keys| {
+            keys.extend(meeting(map, object.start, object.start.saturating_add(object.len))
+                .filter(|o| !Arc::ptr_eq(o, object))
+                .map(|o| o.start));
+        });
         map.insert(object.start, object.clone());
         ANY.store(true, Relaxed);
         stale
@@ -365,8 +398,9 @@ pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
         return Vec::new();
     }
     let mut map = objects_mut();
-    let over: Vec<usize> = meeting(&map, start, start + len).map(|o| o.start).collect();
-    let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
+    let stale = remove_matching(&mut map, |map, keys| {
+        keys.extend(meeting(map, start, start.saturating_add(len)).map(|o| o.start));
+    });
     add(STALE, stale.len() as u64);
     stale
 }
