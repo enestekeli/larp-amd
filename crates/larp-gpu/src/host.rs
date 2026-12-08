@@ -6757,6 +6757,9 @@ fn late_line(frames: f64) {
         let [jobs, prepare_us] = PREPARE_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         tracing::debug!(jobs, prepare_us, "submission preparation: detached recording inventory outside submission lock");
     }
+    if let Some([covered, uncovered, fallback]) = crate::watch::atomic_journal_stats() {
+        tracing::debug!(covered, uncovered, fallback, "write-watch journal: atomic answers and fallback");
+    }
     if let Some([hits, misses]) = crate::watch::answer_cache_stats() {
         tracing::debug!(hits, misses, "write-watch journal: per-thread cached answer hits and misses");
     }
