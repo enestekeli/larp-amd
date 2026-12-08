@@ -12,12 +12,16 @@ Reference: iceboerg00/larp-amd@6b5c936a56d376f6b3d24225be9cd855eae73b5a, base 12
 - Atomic placement b53f699: equivalent local serialization already in cardmem::placement; keep local reservation permits, in-flight charges and failure rollback rather than replacing with stock may_place. Verify concurrent budget admission.
 - FSR / XeSS frame generation, Anti-Lag, overlay, Series S UI pool, Wine quads, saves and AZERTY changes imported. Host changes applied by matching baseline context, not by replacing the custom submission implementation.
 
-## B — main LARP performance ports (next, not integrated)
-1. 447b9cb12 DirectStorage concurrent file handles, SSD guard, fallback and tests. Check local storage module/API and Windows feature flags; preserve decoded-result cache.
-2. 6e1c82a24 retained fence references across held queues and late signals. Adapt to custom sender/relay ownership.
-3. fdb35be7c buffer range scratch and 3e6c00c0a copyback dedup.
-4. 58a733cbf LOD scale hold; 1cfbb4d7e concurrent pipeline cache publisher; verify existing equivalent behavior before porting.
-5. 9b3d8db98 scoped reciprocal correction for SSR, validate shader cache compatibility. Other NVIDIA-only changes lower priority on RDNA3.
+## B — main LARP performance ports (in progress; CI pending)
+- [x] 447b9cb12 DirectStorage concurrent file handles, SSD guard, fallback and tests. Existing file-read concurrency permit and decoded-result cache retained.
+- [x] 6e1c82a24 retained fence references across held queues and late signals, adapted to VecDeque and the custom sender/relay.
+- [x] fdb35be7c buffer range scratch, adapted to the local BTreeMap registry with bounded per-thread scratch.
+- [x] 3e6c00c0a copyback source dedup.
+- [x] 58a733cbf LOD scale hold with local TAA/upscaler settings preserved.
+- [x] 1cfbb4d7e concurrent pipeline cache publisher: equivalent protection already existed; added Windows locked-destination regression.
+- [ ] 9b3d8db98 scoped reciprocal correction for SSR: older shader lowerer does not contain the upstream int_image_load_tests module; adapt helpers/tests and validate cache compatibility before enabling. Other NVIDIA-only changes lower priority on RDNA3.
+
+The checkboxes record code integration only, not successful compilation or GPU validation.
 
 ## C — remaining P0 architecture
 Complete live descriptor generation/ownership protocol, expand SUBMIT_SPLIT, reduce journal writer contention while keeping GetWriteWatch(RESET) serialized. Do not call these closed on unit tests alone.
