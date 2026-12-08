@@ -837,7 +837,7 @@ impl Module {
                         .iter()
                         .map(|&(v, from)| (from, resolve(&repl, v)))
                         .collect();
-                    key.sort();
+                    key.sort_unstable();
                     // The type too: an undefined value of one type is not
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
@@ -852,9 +852,13 @@ impl Module {
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
+            // Compact the existing instruction index buffer in place.
+            // The next pass reuses its allocation, including when no
+            // instruction was eliminated.
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let mut kept = 0;
+            for at in 0..body.len() {
+                let i = body[at];
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
                     let bit = known_bit(&facts, v);
@@ -906,9 +910,11 @@ impl Module {
                 if class == Effect::Writes {
                     read.clear();
                 }
-                kept.push(i);
+                body[kept] = i;
+                kept += 1;
             }
-            self.blocks[b].body = kept;
+            body.truncate(kept);
+            self.blocks[b].body = body;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));

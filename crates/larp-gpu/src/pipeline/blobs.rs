@@ -326,12 +326,28 @@ pub(crate) fn passed_over() -> bool {
 }
 
 /// Whether the entry named `name` is queued for the writer or on disk at
-/// its full header's length (a damaged one is found when it is read).
+/// a matching header and declared length (payload damage is found when read).
 fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+    entries().is_some_and(|dir| plausible_file(&path_of(&dir, name)))
+}
+
+/// Fast warm probe checks the tag and declared length on one open file.
+/// Full payload hashing remains on the actual load path.
+fn plausible_header(header: &[u8; HEADER], length: u64) -> bool {
+    length > HEADER as u64
+        && &header[..8] == TAG
+        && u64::from_le_bytes(header[8..16].try_into().unwrap_or_default()) == length - HEADER as u64
+}
+
+fn plausible_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let Ok(metadata) = file.metadata() else { return false };
+    let mut head = [0; HEADER];
+    file.read_exact(&mut head).is_ok() && plausible_header(&head, metadata.len())
 }
 
 /// What [`read`] found for a pipeline.
@@ -357,10 +373,9 @@ fn read(name: &str) -> Found {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => {
-            let whole = bytes.len() >= HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
-                && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
+            let whole = bytes.get(..HEADER).and_then(|h| <&[u8; HEADER]>::try_from(h).ok())
+                .is_some_and(|h| plausible_header(h, bytes.len() as u64)
+                    && h[16..] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16]);
             if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
         }
     };
@@ -739,4 +754,20 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod warm_blob_tests {
+    use super::*;
+
+    #[test]
+    fn warm_probe_rejects_invalid_tag_length_and_empty_blob() {
+        let mut h = header(b"compiled");
+        assert!(plausible_header(&h, (HEADER + 8) as u64));
+        assert!(!plausible_header(&h, (HEADER + 7) as u64));
+        assert!(!plausible_header(&h, u64::MAX));
+        h[0] ^= 1;
+        assert!(!plausible_header(&h, (HEADER + 8) as u64));
+        assert!(!plausible_header(&header(b""), HEADER as u64));
+    }
 }

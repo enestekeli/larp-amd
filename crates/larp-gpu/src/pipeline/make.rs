@@ -1660,9 +1660,24 @@ fn worker_count() -> usize {
     };
     // On AMD the default is at most 8: the driver's compiler (amdxc64) crashes under parallel
     // load (gamingwithhomie/larp #208, v1.1.12-amd); LARP_PRELOAD_THREADS still wins.
-    let workers = if env_val.is_none() && larp_shader::emit::host_is_amd_now() { workers.min(8) } else { workers };
+    let workers = if env_val.is_none() && larp_shader::emit::host_is_amd_now() {
+        workers.min(amd_default_worker_cap(crate::memory_policy::enabled(), crate::host::available_physical_ram()))
+    } else {
+        workers
+    };
     tracing::info!(workers, "host pipeline workers: started");
     workers
+}
+
+/// On the opt-in 16 GiB host profile leave more room for the driver's
+/// transient compiler allocations. Explicit preload settings always win.
+fn amd_default_worker_cap(profile: bool, available: Option<u64>) -> usize {
+    if !profile { return 8; }
+    match available {
+        Some(n) if n < (4 << 30) => 2,
+        Some(n) if n < (8 << 30) => 4,
+        _ => 6,
+    }
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -1928,6 +1943,15 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amd_default_worker_cap_preserves_stock_and_reserves_host_ram() {
+        assert_eq!(amd_default_worker_cap(false, Some(0)), 8);
+        assert_eq!(amd_default_worker_cap(true, None), 6);
+        assert_eq!(amd_default_worker_cap(true, Some(3 << 30)), 2);
+        assert_eq!(amd_default_worker_cap(true, Some(4 << 30)), 4);
+        assert_eq!(amd_default_worker_cap(true, Some(8 << 30)), 6);
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {

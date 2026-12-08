@@ -39,3 +39,10 @@ jobs:
           cargo test --locked -p larp-shader --lib opcode_lut_tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-shader --lib successor_iter_tests
+      - name: Pipeline warm cache and worker limits
+        run: |
+          cargo test --locked -p larp-gpu --lib warm_blob_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib amd_default_worker_cap
+      - name: Shader library regressions
+        run: cargo test --locked -p larp-shader --lib
