@@ -86,8 +86,8 @@ impl Exit {
 
     /// Control flow has at most two outgoing edges. Keep duplicate branch
     /// targets and original order, since predecessor/phi ordering matters.
-    pub(crate) fn successor_iter(&self) -> impl DoubleEndedIterator<Item = usize> {
-        match *self {
+    pub(crate) fn successor_iter(self) -> impl DoubleEndedIterator<Item = usize> {
+        match self {
             Exit::Jump(b) => [Some(b), None],
             Exit::Branch { taken, not_taken } => [Some(taken), Some(not_taken)],
             Exit::End | Exit::Indirect => [None, None],
