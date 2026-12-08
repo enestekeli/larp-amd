@@ -3189,6 +3189,8 @@ struct CardInflight {
 unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
+// Once published, CardWork is never removed. Planning needs readiness only.
+static CARD_WORK_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn root_param_constants(
     shader_register: u32,
@@ -5299,7 +5301,7 @@ fn plan_card_order(runs: &[&HostList]) {
         return;
     }
     // The card copies go in a list of the card's own work.
-    let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let card = CARD_WORK_READY.load(Ordering::Acquire);
     let (written, by_copy, owners) = {
         let line = line();
         if line.written.is_empty() {
@@ -5862,6 +5864,7 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+    let mut index: FastMap<usize, usize> = FastMap::default();
     for list in runs {
         for step in &list.deferred().copies {
             // A range brought up to date exactly by the engine's size
@@ -5875,9 +5878,14 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
             if let Some((shadow, address, len)) = refreshed
                 && shadow.writes_pending()
             {
-                match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
-                    Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
-                    None => spans.push((shadow.clone(), *address, *address + *len)),
+                let key = Arc::as_ptr(shadow) as usize;
+                let end = *address + *len;
+                if let Some(&i) = index.get(&key) {
+                    let span = &mut spans[i];
+                    (span.1, span.2) = (span.1.min(*address), span.2.max(end));
+                } else {
+                    index.insert(key, spans.len());
+                    spans.push((shadow.clone(), *address, end));
                 }
             }
         }
@@ -6296,6 +6304,9 @@ fn relay_hand_back(back: &[Declared]) {
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
+    if let Some([hits, misses]) = crate::watch::answer_cache_stats() {
+        tracing::debug!(hits, misses, "write-watch journal: per-thread cached answer hits and misses");
+    }
     if sender_enabled() {
         let [jobs, sending_us, joining_us] = [0, 1, 2].map(|i| SENDER_STATS[i].swap(0, Ordering::Relaxed));
         tracing::debug!(jobs, sending_us, joining_us, "submission sender: jobs, worker time and caller join time");
@@ -6583,18 +6594,26 @@ fn late_line(frames: f64) {
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
+    gather_declared(runs, false)
+}
+
+/// Gather both declaration paths with stable first-appearance ordering.
+/// Exact duplicate ranges are ignored, never joined or reordered.
+fn gather_declared(runs: &[&HostList], card_only: bool) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     let mut index: FastMap<usize, usize> = FastMap::default();
+    let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
+        if card_only && !shadow.carded() {
+            return;
+        }
         let range = (address, address + len);
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if !seen.insert((key, range.0, range.1)) {
+            return;
+        }
         match index.get(&key).copied() {
-            Some(i) => {
-                let ranges = &mut back[i].1;
-                if !ranges.contains(&range) {
-                    ranges.push(range);
-                }
-            }
+            Some(i) => back[i].1.push(range),
             None => {
                 index.insert(key, back.len());
                 back.push((shadow.clone(), vec![range]));
@@ -7940,6 +7959,7 @@ impl Host {
         *READY.get_or_init(|| match self.make_card_work() {
             Ok(work) => {
                 *CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
+                CARD_WORK_READY.store(true, Ordering::Release);
                 true
             }
             Err(e) => {
@@ -8105,39 +8125,7 @@ impl Host {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy.
-        let mut declared: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
-        for list in runs {
-            for step in &list.deferred().copies {
-                if let Step::GpuWrite(shadow, address, len) = step
-                    && shadow.carded()
-                {
-                    let range = (*address, *address + *len);
-                    match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                        Some((_, ranges)) => {
-                            if !ranges.contains(&range) {
-                                ranges.push(range);
-                            }
-                        }
-                        None => declared.push((shadow.clone(), vec![range])),
-                    }
-                }
-            }
-            // What the list's card copies write ([`copy_late`]).
-            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                if !shadow.carded() {
-                    continue;
-                }
-                let range = (*address, *address + *len);
-                match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    Some((_, ranges)) => {
-                        if !ranges.contains(&range) {
-                            ranges.push(range);
-                        }
-                    }
-                    None => declared.push((shadow.clone(), vec![range])),
-                }
-            }
-        }
+        let declared = gather_declared(runs, true);
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
