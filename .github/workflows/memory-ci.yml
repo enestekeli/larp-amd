@@ -1,0 +1,27 @@
+name: Windows memory regression
+on:
+  push:
+    branches: [main, 'perf/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: memory-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pinned Rust toolchain
+        run: rustup show
+      - name: Check application and GPU diagnostics
+        run: |
+          cargo check --locked -p larp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --locked -p larp-gpu --features diagnostics
+      - name: Memory policy regression tests (no title or physical GPU required)
+        run: cargo test --locked -p larp-gpu --lib memory_policy::tests
+      - name: Mip cache settings regression tests
+        run: cargo test --locked -p larp-gpu --lib kept_cap_tests
