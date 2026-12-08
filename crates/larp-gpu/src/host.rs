@@ -4604,6 +4604,7 @@ impl SendPublication {
 static PUBLISHED_SEND: SendPublication = SendPublication::new();
 static SEND_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 static ASYNC_SEND_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static EARLY_ASK_DURING_SEND: AtomicU64 = AtomicU64::new(0);
 
 /// With the submission lock held, no next reservation may use the queue
 /// or the signalled counters until its predecessor has been confirmed.
@@ -6770,7 +6771,8 @@ fn late_line(frames: f64) {
     if crate::watch::ask_first_enabled() {
         let reused = EARLY_ASK[0].swap(0, Ordering::Relaxed);
         let retried = EARLY_ASK[1].swap(0, Ordering::Relaxed);
-        tracing::debug!(reused, retried, "early write-watch: reuse and full retry after planning");
+        let begun_during_send = EARLY_ASK_DURING_SEND.swap(0, Ordering::Relaxed);
+        tracing::debug!(reused, retried, begun_during_send, "early write-watch: reuse, full retry and overlap with sender");
     }
     if !late() {
         return;
@@ -10355,7 +10357,6 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        wait_published_send();
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -10375,13 +10376,24 @@ impl Host {
             epoch.and_then(|epoch| {
                 let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
                 gather_refresh_spans(runs, prepared_steps.as_deref(), &mut spans);
+                let sending = PUBLISHED_SEND.current() != 0;
                 let job = crate::watch::begin_early_ask(spans.into_values().collect())?;
+                if sending {
+                    EARLY_ASK_DURING_SEND.fetch_add(1, Ordering::Relaxed);
+                }
                 early_epoch = Some(epoch);
                 Some(job)
             })
         } else {
             None
         };
+        // The preceding submit's AskScope ended before it released this
+        // lock. Its sender records/sends owned GPU lists, not title-memory
+        // write-watch data, so the new early ask can run during its send.
+        // Keep all actual card-order planning, settles and queue work
+        // behind the acknowledgement gate. If a flight lands, the existing
+        // early epoch/settling checks force another ask before refreshes.
+        wait_published_send();
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
