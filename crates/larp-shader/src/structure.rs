@@ -804,7 +804,7 @@ impl<'a> Lanes<'a> {
         let mut incoming = vec![Vec::new(); blocks.len()];
         let (mut defs, mut phis) = (Map::default(), Map::default());
         for (b, block) in blocks.iter().enumerate() {
-            for (k, s) in block.exit.successors().into_iter().enumerate() {
+            for (k, s) in block.exit.successor_iter().enumerate() {
                 incoming[s].push((b, k == 0));
             }
             for (i, phi) in block.phis.iter().enumerate() {

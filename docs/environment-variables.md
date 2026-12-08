@@ -143,3 +143,5 @@ The RDNA3 profile also selects a launch-time stream pool budget of 40% of the le
 ### Shader compilation concurrency
 
 The content-addressed conversion cache now coalesces simultaneous misses for a key within one process. A completed entry is rechecked before another conversion, and a complete entry published by a competing process is accepted when publication races. AMD non-uniform heap override lists are parsed once per launch for both possible host defaults. The existing safe shader hashes, wave fallback, and BVH fences are unchanged. The translator source digest changes, so cache compatibility must be determined by the existing manifest/key mechanism; do not prewarm using this intermediate build.
+
+The shader decoder uses compile-time opcode lookup tables from the existing GFX10 tables; unknown opcodes and VOP3 aliases keep the original mapping. Control-flow walks use allocation-free successor iteration where a vector is not needed. These are translator implementation changes, not new ISA semantics. An exhaustive test compares every u16 opcode in every encoding to the prior binary-search reference.

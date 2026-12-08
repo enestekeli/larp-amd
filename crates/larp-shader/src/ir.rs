@@ -81,11 +81,17 @@ pub enum Exit {
 
 impl Exit {
     pub fn successors(&self) -> Vec<usize> {
+        self.successor_iter().collect()
+    }
+
+    /// Control flow has at most two outgoing edges. Keep duplicate branch
+    /// targets and original order, since predecessor/phi ordering matters.
+    pub(crate) fn successor_iter(&self) -> impl DoubleEndedIterator<Item = usize> {
         match *self {
-            Exit::Jump(b) => vec![b],
-            Exit::Branch { taken, not_taken } => vec![taken, not_taken],
-            Exit::End | Exit::Indirect => vec![],
-        }
+            Exit::Jump(b) => [Some(b), None],
+            Exit::Branch { taken, not_taken } => [Some(taken), Some(not_taken)],
+            Exit::End | Exit::Indirect => [None, None],
+        }.into_iter().flatten()
     }
 }
 
@@ -728,7 +734,7 @@ fn loops(blocks: &[Block]) -> Vec<(usize, Vec<bool>)> {
     }
     let mut out: Vec<(usize, Vec<bool>)> = Vec::new();
     for &q in &order {
-        for h in blocks[q].exit.successors() {
+        for h in blocks[q].exit.successor_iter() {
             if index[h] > index[q] {
                 continue;
             }
@@ -807,7 +813,7 @@ pub(crate) fn ways(p: &Program) -> Vec<Option<Way>> {
             }
         };
         for &b in order.iter().rev().filter(|&&b| body[b]) {
-            let nearest = p.blocks[b].exit.successors().into_iter().map(|t| step(&far, b, t)).min();
+            let nearest = p.blocks[b].exit.successor_iter().map(|t| step(&far, b, t)).min();
             far[b] = nearest.map_or(NEVER, |d| d.saturating_add(1));
         }
         for b in (0..n).filter(|&b| inner[b] == Some(l)) {
@@ -1186,7 +1192,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             inside[x] = true;
             match p.blocks[x].exit {
                 Exit::End | Exit::Indirect => return None,
-                exit => stack.extend(exit.successors()),
+                exit => stack.extend(exit.successor_iter()),
             }
         }
         // entered only through the branch
@@ -1276,7 +1282,7 @@ pub(crate) fn left(p: &Program) -> Vec<Left> {
                 continue;
             }
             region[x] = true;
-            stack.extend(p.blocks[x].exit.successors());
+            stack.extend(p.blocks[x].exit.successor_iter());
         }
         let ends = (0..n).any(|x| at_target(x) && p.blocks[x].exit == Exit::End);
         let to = (0..n).find(|&x| at_target(x));
@@ -1338,8 +1344,8 @@ pub(crate) fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
     while let Some(top) = stack.last_mut() {
         let (b, i) = *top;
         top.1 += 1;
-        match blocks[b].exit.successors().get(i) {
-            Some(&s) if !seen[s] => {
+        match blocks[b].exit.successor_iter().nth(i) {
+            Some(s) if !seen[s] => {
                 seen[s] = true;
                 stack.push((s, 0));
             }
@@ -1360,7 +1366,7 @@ fn link(blocks: &mut [Block]) {
         block.preds.clear();
     }
     for b in 0..blocks.len() {
-        for s in blocks[b].exit.successors() {
+        for s in blocks[b].exit.successor_iter() {
             blocks[s].preds.push(b);
         }
     }
@@ -1377,7 +1383,7 @@ pub(crate) fn irreducible_edge(
     let &entry = order.first()?;
     let idom = idoms(blocks, order, index);
     for &b in order {
-        for s in blocks[b].exit.successors() {
+        for s in blocks[b].exit.successor_iter() {
             if index[s] > index[b] {
                 continue;
             }
@@ -1471,7 +1477,7 @@ fn split_irreducible(blocks: &mut Vec<Block>) -> Result<(), ShaderError> {
             }
             copy[b] = blocks.len() + copied.len();
             copied.push(b);
-            for s in blocks[b].exit.successors() {
+            for s in blocks[b].exit.successor_iter() {
                 if region[s] && s != header {
                     stack.push(s);
                 }
@@ -1586,7 +1592,7 @@ fn liveness(blocks: &[Block], order: &[usize]) -> (Vec<RegSet>, Vec<RegSet>) {
         changed = false;
         for &b in order.iter().rev() {
             let mut out = empty;
-            for s in blocks[b].exit.successors() {
+            for s in blocks[b].exit.successor_iter() {
                 for (o, i) in out.iter_mut().zip(&live_in[s]) {
                     *o |= i;
                 }
@@ -2056,4 +2062,24 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
         Operand::Const(_) | Operand::Literal(_) | Operand::Attr { .. } => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod successor_iter_tests {
+    use super::Exit;
+
+    #[test]
+    fn preserves_branch_order_duplicates_and_empty_exits() {
+        for (exit, expected) in [
+            (Exit::Jump(3), vec![3]),
+            (Exit::Branch { taken: 9, not_taken: 2 }, vec![9, 2]),
+            (Exit::Branch { taken: 7, not_taken: 7 }, vec![7, 7]),
+            (Exit::End, vec![]),
+            (Exit::Indirect, vec![]),
+        ] {
+            assert_eq!(exit.successor_iter().collect::<Vec<_>>(), expected);
+            assert_eq!(exit.successors(), expected);
+            assert_eq!(exit.successor_iter().rev().collect::<Vec<_>>(), expected.into_iter().rev().collect::<Vec<_>>());
+        }
+    }
 }
