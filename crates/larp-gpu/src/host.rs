@@ -4404,6 +4404,43 @@ fn off_line_compare() -> bool {
 
 static OFF_LINE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+fn compare_words(first: u32, skew: u32, size: u32, pieces: u32, at: u32, flown: bool) -> [u32; 6] {
+    [first, skew, size, pieces, at * 4, if flown { 2 } else { 1 }]
+}
+
+fn fetch_words(compare: [u32; 6], landed: u32, slots: u32) -> ([u32; 8], u32) {
+    let [first, skew, size, pieces, offset, _] = compare;
+    let groups = pieces.clamp(1, 65535);
+    ([first, skew, size, pieces, offset, landed, slots, groups], groups)
+}
+
+#[cfg(test)]
+mod offline_compare_tests {
+    use super::*;
+
+    #[test]
+    fn compare_packet_matches_inline_constants() {
+        assert_eq!(compare_words(7, 8, 65536, 12, 31, false), [7, 8, 65536, 12, 124, 1]);
+        assert_eq!(compare_words(7, 8, 65536, 12, 31, true), [7, 8, 65536, 12, 124, 2]);
+    }
+
+    #[test]
+    fn fetch_packet_keeps_offsets_and_dispatch_bounds() {
+        for (pieces, expected) in [(0, 1), (1, 1), (32768, 32768), (65535, 65535), (65536, 65535)] {
+            let (words, groups) = fetch_words(compare_words(1, 2, 4096, pieces, 9, true), 20, 256);
+            assert_eq!(words, [1, 2, 4096, pieces, 36, 20, 256, expected]);
+            assert_eq!(groups, expected);
+        }
+    }
+
+    #[test]
+    fn reserved_compare_list_retains_its_own_send_group() {
+        assert_eq!(late_group_ends(vec![1], Some(2), 3), vec![1, 2]);
+        let plan = FencePlan::new([5, 11], 0, 2).unwrap();
+        assert_eq!([plan.mark(0), plan.mark(1), plan.last], [6, 7, 8]);
+    }
+}
+
 struct CompareDispatch {
     buffer: ID3D12Resource,
     before: ID3D12Resource,
@@ -4446,7 +4483,7 @@ impl CompareRecord {
             Some(CompareDispatch {
                 buffer: r.shadow.buffer.clone(),
                 before: before?,
-                constants: [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if flown { 2 } else { 1 }],
+                constants: compare_words(r.span.first, r.span.skew, size as u32, r.span.pieces, r.at, flown),
             })
         }).collect();
         let fetch = if flown && let Some(inflight) = &work.inflight {
@@ -4457,13 +4494,10 @@ impl CompareRecord {
                     every = false;
                     continue;
                 };
-                let groups = r.span.pieces.clamp(1, 65535);
-                dispatches.push(FetchDispatch {
-                    buffer: r.shadow.buffer.clone(),
-                    constants: [r.span.first, r.span.skew, size as u32, r.span.pieces,
-                        r.at * 4, inflight.landed, inflight.fetched.2, groups],
-                    groups,
-                });
+                let (constants, groups) = fetch_words(
+                    compare_words(r.span.first, r.span.skew, size as u32, r.span.pieces, r.at, true),
+                    inflight.landed, inflight.fetched.2);
+                dispatches.push(FetchDispatch { buffer: r.shadow.buffer.clone(), constants, groups });
             }
             plan.inflight = every;
             plan.inflight_landed = inflight.landed;
@@ -8621,43 +8655,15 @@ impl Host {
                     fail(format_args!("compare list interface could not be obtained ({e})"))));
                 plan.check_record = Some(packet);
             } else {
-            // SAFETY: the list's last run finished (its submission was
-            // waited for, and it came back after that); live buffers; the
-            // compare's own root signature.
-            let recorded = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
-                    crate::cardzones::layer(list, false, "layer: compare of card copies");
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
-                        let Some((_, Some(before), size)) = r.shadow.card_sides() else {
-                            continue;
-                        };
-                        let store = flown;
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
-                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces, 1, 1);
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                    // The fetch inside the flight (`inflight_fetch`): behind
-                    // every compare of the list, the pieces they flagged go
-                    // to slots in the PC's memory.
-                    if flown && let Some(inflight) = &work.inflight {
+                // SAFETY: the list's last run finished (its submission was
+                // waited for, and it came back after that); live buffers; the
+                // compare's own root signature.
+                let recorded = unsafe {
+                    (|| -> windows::core::Result<ID3D12CommandList> {
+                        allocator.Reset()?;
+                        list.Reset(allocator, None)?;
+                        crate::cardzones::layer(list, false, "layer: compare of card copies");
+                        // What the submission's shaders wrote, first.
                         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -8667,36 +8673,63 @@ impl Host {
                                 }),
                             },
                         }]);
-                        list.SetComputeRootSignature(&inflight.root);
-                        list.SetPipelineState(&inflight.pso);
-                        list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
-                        let mut every = true;
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                         for r in plan.ranges.iter().filter(|r| r.compared) {
-                            let Some((_, Some(_), size)) = r.shadow.card_sides() else {
-                                every = false;
+                            let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                                 continue;
                             };
-                            let groups = r.span.pieces.clamp(1, 65535);
-                            let constants =
-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
-                            list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                            let constants = compare_words(r.span.first, r.span.skew, size as u32, r.span.pieces, r.at, flown);
+                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                            list.Dispatch(groups, 1, 1);
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            list.Dispatch(r.span.pieces, 1, 1);
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
-                        plan.inflight = every;
-                        plan.inflight_landed = inflight.landed;
-                    }
-                    crate::cardzones::layer_close(list);
-                    list.Close()?;
-                    list.cast()
-                })()
-            };
-            match recorded {
-                Ok(list) => plan.check = Some(list),
-                Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
-            }
+                        // The fetch inside the flight (`inflight_fetch`): behind
+                        // every compare of the list, the pieces they flagged go
+                        // to slots in the PC's memory.
+                        if flown && let Some(inflight) = &work.inflight {
+                            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(None),
+                                    }),
+                                },
+                            }]);
+                            list.SetComputeRootSignature(&inflight.root);
+                            list.SetPipelineState(&inflight.pso);
+                            list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
+                            let mut every = true;
+                            for r in plan.ranges.iter().filter(|r| r.compared) {
+                                let Some((_, Some(_), size)) = r.shadow.card_sides() else {
+                                    every = false;
+                                    continue;
+                                };
+                                let (constants, groups) = fetch_words(
+                                    compare_words(r.span.first, r.span.skew, size as u32, r.span.pieces, r.at, true),
+                                    inflight.landed, inflight.fetched.2);
+                                list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                                list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                                list.Dispatch(groups, 1, 1);
+                            }
+                            plan.inflight = every;
+                            plan.inflight_landed = inflight.landed;
+                        }
+                        crate::cardzones::layer_close(list);
+                        list.Close()?;
+                        list.cast()
+                    })()
+                };
+                match recorded {
+                    Ok(list) => plan.check = Some(list),
+                    Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+                }
             }
             plan.lists.push((true, check));
         }
