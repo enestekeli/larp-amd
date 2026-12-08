@@ -69,3 +69,5 @@ jobs:
         run: cargo test --locked -p larp-gpu --lib submit_prepare_tests
       - name: Off-line compare packet and queue group regressions
         run: cargo test --locked -p larp-gpu --lib offline_compare_tests
+      - name: Independent sender publication gate regressions
+        run: cargo test --locked -p larp-gpu --lib async_sender_tests
