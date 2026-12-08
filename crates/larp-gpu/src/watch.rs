@@ -177,6 +177,7 @@ struct AtomicJournal {
     coverage: Box<[AtomicRange]>,
     count: AtomicUsize,
     asked: AtomicU64,
+    kept: AtomicBool,
     valid: AtomicBool,
 }
 
@@ -188,6 +189,7 @@ impl AtomicJournal {
             coverage: (0..coverage).map(|_| AtomicRange::default()).collect(),
             count: AtomicUsize::new(0),
             asked: AtomicU64::new(0),
+            kept: AtomicBool::new(false),
             valid: AtomicBool::new(true),
         }
     }
@@ -260,6 +262,23 @@ impl AtomicJournal {
             }
         }
         Some(lo != 0 && last <= self.coverage[lo - 1].end.load(Ordering::SeqCst))
+    }
+
+    fn covers_all(&self, ranges: &[(usize, usize)], epoch: &AtomicU64) -> Option<bool> {
+        let before = epoch.load(Ordering::SeqCst);
+        if before & 1 != 0 || !self.valid.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut covered = self.kept.load(Ordering::SeqCst);
+        if covered {
+            for &(a, b) in ranges {
+                if a < b && !self.holds(a / PAGE, b.div_ceil(PAGE))? {
+                    covered = false;
+                    break;
+                }
+            }
+        }
+        (epoch.load(Ordering::SeqCst) == before && self.valid.load(Ordering::SeqCst)).then_some(covered)
     }
 
     fn answer(&self, first: usize, last: usize, epoch: &AtomicU64) -> Option<Option<Answer>> {
@@ -336,6 +355,19 @@ mod atomic_journal_tests {
         mirror.asked.store(13, Ordering::SeqCst);
         epoch.store(4, Ordering::SeqCst);
         assert_eq!(mirror.answer(3, 4, &epoch), Some(Some((13, vec![(3, 13)]))));
+    }
+
+    #[test]
+    fn coverage_check_respects_kept_and_epoch() {
+        let mirror = AtomicJournal::new(32, 8);
+        let epoch = AtomicU64::new(2);
+        mirror.publish_coverage(&index(&[(0, 5), (3, 9)]));
+        assert_eq!(mirror.covers_all(&[(PAGE, 2 * PAGE)], &epoch), Some(false));
+        mirror.kept.store(true, Ordering::SeqCst);
+        assert_eq!(mirror.covers_all(&[(PAGE, 2 * PAGE), (4 * PAGE, 9 * PAGE)], &epoch), Some(true));
+        assert_eq!(mirror.covers_all(&[(0, 9 * PAGE)], &epoch), Some(false));
+        epoch.store(3, Ordering::SeqCst);
+        assert_eq!(mirror.covers_all(&[(PAGE, 2 * PAGE)], &epoch), None);
     }
 
     #[test]
@@ -717,6 +749,11 @@ pub(crate) fn begin_early_ask(ranges: Vec<(usize, usize)>) -> Option<EarlyAsk> {
 /// Reuse an early ask only if every final refresh range was already
 /// successfully covered. Missing or guarded ranges use the original ask.
 pub(crate) fn covers_all(ranges: &[(usize, usize)]) -> bool {
+    if let Some(mirror) = atomic_journal()
+        && let Some(covered) = mirror.covers_all(ranges, &JOURNAL_EPOCH)
+    {
+        return covered;
+    }
     let j = journal_read();
     j.kept && ranges.iter().all(|&(a, b)| a >= b || j.ahead_index.holds(a / PAGE, b.div_ceil(PAGE)))
 }
@@ -1081,6 +1118,7 @@ impl Drop for JournalWrite {
                     self.0.coverage_changed = false;
                 }
                 mirror.asked.store(self.0.ahead_asked, Ordering::SeqCst);
+                mirror.kept.store(self.0.kept, Ordering::SeqCst);
             }
         }
         if self.1 {
