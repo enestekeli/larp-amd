@@ -75,3 +75,10 @@ jobs:
         run: cargo test --locked -p larp-gpu --lib atomic_journal_tests
       - name: Ready texture notification regressions
         run: cargo test --locked -p larp-gpu --lib pending_texture_tests
+      - name: Upstream descriptor retirement regressions
+        run: |
+          cargo test --locked -p larp-gpu --lib a_released_slot_taken_again_keeps_the_new_takers_resource
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib give_back_counts_and_empties_only_taken_slots
+      - name: Upstream native compiler guard regression
+        run: cargo test --locked -p larp-gpu --lib seh_guard_passes_normal_return
