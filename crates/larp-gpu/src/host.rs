@@ -2254,7 +2254,7 @@ pub(crate) struct HostList {
     /// [`LEASE_BEHIND`]), held until that recording is done with: the list
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
-    leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
+    leases: Mutex<[Option<Arc<crate::allocators::Lease>>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// The work its indirect executions may still do (`indirect`): a
@@ -4562,8 +4562,59 @@ impl CompareRecord {
     }
 }
 
-fn record_and_send(host: &Host, compare: Option<CompareRecord>, submitted: &mut [u64; 2],
+type PreludeFill = (ID3D12Resource, u64, Arc<crate::shadow::Shadow>, u64, u64);
+
+/// List and allocator lease are held until the worker closes the list.
+/// HostList retains its own lease until the actual GPU flight lands.
+struct PreludeRecord {
+    list: ID3D12GraphicsCommandList,
+    lease: Arc<crate::allocators::Lease>,
+    fills: Vec<PreludeFill>,
+}
+
+impl PreludeRecord {
+    fn record(self) -> windows::core::Result<()> {
+        record_prelude(&self.list, &self.fills)?;
+        self.lease.closed();
+        OFF_LINE_PRELUDES.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+static OFF_LINE_PRELUDES: AtomicU64 = AtomicU64::new(0);
+
+fn record_prelude(list: &ID3D12GraphicsCommandList, fills: &[PreludeFill]) -> windows::core::Result<()> {
+    // SAFETY: the caller exclusively owns an open list and its allocator
+    // lease; all source shadows and destination resources are retained.
+    unsafe {
+        crate::cardzones::layer(list, false, "layer: preludes");
+        FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }]);
+        let mut seen = FastSet::default();
+        let mut chunks = Vec::new();
+        for (chunk, at, shadow, from, len) in fills {
+            list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
+            if seen.insert(chunk.as_raw() as usize) {
+                chunks.push(chunk);
+            }
+        }
+        let read: Vec<D3D12_RESOURCE_BARRIER> = chunks.iter()
+            .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
+            .collect();
+        list.ResourceBarrier(&read);
+        crate::cardzones::layer_close(list);
+        list.Close()
+    }
+}
+
+fn record_and_send(host: &Host, preludes: Vec<PreludeRecord>, compare: Option<CompareRecord>, submitted: &mut [u64; 2],
     queue: usize, lists: &[Option<ID3D12CommandList>], ends: &[usize]) -> SendResult {
+    for packet in preludes {
+        packet.record()?;
+    }
     if let Some(packet) = compare {
         packet.record()?;
     }
@@ -4758,6 +4809,7 @@ struct SendReceipt {
 }
 
 struct SendJob {
+    preludes: Vec<PreludeRecord>,
     compare: Option<CompareRecord>,
     submitted: [u64; 2],
     queue: usize,
@@ -4808,10 +4860,10 @@ fn sender_thread() -> Option<&'static std::sync::mpsc::SyncSender<SendJob>> {
                 let Some(host) = host() else {
                     fail(format_args!("submission sender has no host"));
                 };
-                let SendJob { compare, mut submitted, queue, lists, ends, completion } = job;
+                let SendJob { preludes, compare, mut submitted, queue, lists, ends, completion } = job;
                 let mut guard = WorkerSendGuard(matches!(&completion, SendCompletion::Worker(..)));
                 let started = std::time::Instant::now();
-                let result = record_and_send(host, compare, &mut submitted, queue, &lists, &ends);
+                let result = record_and_send(host, preludes, compare, &mut submitted, queue, &lists, &ends);
                 let sent_at = crate::cardzones::sent_at();
                 SENDER_STATS[0].fetch_add(1, Ordering::Relaxed);
                 SENDER_STATS[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -6752,7 +6804,8 @@ fn late_line(frames: f64) {
     }
     if off_line_compare() {
         let [jobs, record_us] = OFF_LINE_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
-        tracing::debug!(jobs, record_us, "submission sender: off-line compare recording");
+        let preludes = OFF_LINE_PRELUDES.swap(0, Ordering::Relaxed);
+        tracing::debug!(jobs, record_us, preludes, "submission sender: off-line compare and constant-buffer prelude recording");
     }
     if prepare_outside_lock() {
         let [jobs, prepare_us] = PREPARE_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
@@ -7381,7 +7434,7 @@ impl Host {
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
                 behind: OnceLock::new(),
-                leases: Mutex::new([lease, None, None]),
+                leases: Mutex::new([lease.map(Arc::new), None, None]),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
@@ -10588,6 +10641,8 @@ impl Host {
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
+        let mut preludes = Vec::new();
+        let defer_preludes = late && !own && off_line_compare();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
@@ -10630,7 +10685,7 @@ impl Host {
             {
                 lists.push(Some(sync));
             }
-            if let Some(prelude) = list.prelude(&mut noted) {
+            if let Some(prelude) = list.prelude(&mut noted, defer_preludes, &mut preludes) {
                 lists.push(Some(prelude));
             }
             crate::cardzones::layers_before(i, queue);
@@ -10802,7 +10857,7 @@ impl Host {
                         let (done, rx) = std::sync::mpsc::channel();
                         (SendCompletion::Caller(done), Some(rx))
                     };
-                    let job = SendJob { compare, submitted: *submitted, queue, lists, ends, completion };
+                    let job = SendJob { preludes, compare, submitted: *submitted, queue, lists, ends, completion };
                     match sender.send(job) {
                         Ok(()) => Some(match rx {
                             Some(rx) => PendingSend::Caller(SenderTicket(Some(rx)), plan),
@@ -10810,18 +10865,18 @@ impl Host {
                         }),
                         Err(e) => {
                             let job = e.0;
-                            let result = record_and_send(self, job.compare, &mut submitted, queue, &job.lists, &job.ends);
+                            let result = record_and_send(self, job.preludes, job.compare, &mut submitted, queue, &job.lists, &job.ends);
                             receipt = Some(SendReceipt { submitted: *submitted, result, sent_at: crate::cardzones::sent_at() });
                             None
                         }
                     }
                 } else {
-                    let result = record_and_send(self, compare, &mut submitted, queue, &lists, &ends);
+                    let result = record_and_send(self, preludes, compare, &mut submitted, queue, &lists, &ends);
                     receipt = Some(SendReceipt { submitted: *submitted, result, sent_at: crate::cardzones::sent_at() });
                     None
                 }
             } else {
-                let result = record_and_send(self, compare, &mut submitted, queue, &lists, &ends);
+                let result = record_and_send(self, preludes, compare, &mut submitted, queue, &lists, &ends);
                 receipt = Some(SendReceipt { submitted: *submitted, result, sent_at: crate::cardzones::sent_at() });
                 None
             };
@@ -11481,7 +11536,7 @@ impl HostList {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
         let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, list))?;
-        leases[side] = Some(lease);
+        leases[side] = Some(Arc::new(lease));
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
         }
@@ -11824,7 +11879,7 @@ impl HostList {
     /// At submission: the list that runs just before this one with the
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`.
-    fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
+    fn prelude(&self, noted: &mut PreludeNotes, defer: bool, packets: &mut Vec<PreludeRecord>) -> Option<ID3D12CommandList> {
         let _zone = larp_tracy::zone!("list prelude");
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
@@ -11834,43 +11889,22 @@ impl HostList {
         let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
             fail(format_args!("no host list for a prelude"));
         };
-        // SAFETY: the prelude's last submission has finished (the list's
-        // has: a host list is submitted again only after that); the
-        // buffers are live.
-        let recorded = unsafe {
-            self.open_side(LEASE_PRELUDE, list).and_then(|()| {
-                crate::cardzones::layer(list, false, "layer: preludes");
-                // Behind what the flights' shaders wrote to the copies,
-                // into the scratch (a GPU upload heap's buffer, in the
-                // common state, taken to the copy state by the copy),
-                // which the list's draws then read.
-                FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
-                let mut chunks: Vec<&ID3D12Resource> = Vec::new();
-                for (chunk, at, shadow, from, len) in &fills {
-                    list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
-                    if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
-                        chunks.push(chunk);
-                    }
-                }
-                let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
-                    .iter()
-                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
-                    .collect();
-                list.ResourceBarrier(&read);
-                crate::cardzones::layer_close(list);
-                list.Close()
-            })
-        };
-        if let Err(e) = recorded {
+        // Open on the caller's allocator pool, then transfer an owned
+        // recording packet; no raw HostList pointer crosses threads.
+        if let Err(e) = self.open_side(LEASE_PRELUDE, list) {
+            fail(format_args!("a host prelude did not open ({e})"));
+        }
+        if defer {
+            let lease = self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_PRELUDE]
+                .as_ref().expect("open prelude has its lease").clone();
+            packets.push(PreludeRecord { list: list.clone(), lease, fills });
+            return Some(list.cast().unwrap_or_else(|e|
+                fail(format_args!("a host prelude interface could not be obtained ({e})"))));
+        }
+        if let Err(e) = record_prelude(list, &fills) {
             fail(format_args!("a host prelude did not record ({e})"));
         }
         self.closed_side(LEASE_PRELUDE);
-        // The copies are held by the list's steps until it is reset.
-        drop(fills);
         list.cast().ok()
     }
 
