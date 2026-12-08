@@ -4585,7 +4585,23 @@ fn independent_sender() -> bool {
         && std::env::var("LARP_SUBMIT_ASYNC").is_ok_and(|s| s.trim() == "1"))
 }
 
-static PUBLISHED_SEND: AtomicU64 = AtomicU64::new(0);
+struct SendPublication(AtomicU64);
+
+impl SendPublication {
+    const fn new() -> Self { Self(AtomicU64::new(0)) }
+
+    fn current(&self) -> u64 { self.0.load(Ordering::Acquire) }
+
+    fn begin(&self, number: u64) -> bool {
+        number != 0 && self.0.compare_exchange(0, number, Ordering::Release, Ordering::Relaxed).is_ok()
+    }
+
+    fn finish(&self, number: u64) -> bool {
+        number != 0 && self.0.compare_exchange(number, 0, Ordering::Release, Ordering::Relaxed).is_ok()
+    }
+}
+
+static PUBLISHED_SEND: SendPublication = SendPublication::new();
 static SEND_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 static ASYNC_SEND_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -4593,12 +4609,12 @@ static ASYNC_SEND_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// or the signalled counters until its predecessor has been confirmed.
 /// External present/readback paths also wait for an already-published send.
 fn wait_published_send() {
-    if !independent_sender() || PUBLISHED_SEND.load(Ordering::Acquire) == 0 {
+    if !independent_sender() || PUBLISHED_SEND.current() == 0 {
         return;
     }
     let started = std::time::Instant::now();
     let mut guard = line();
-    while PUBLISHED_SEND.load(Ordering::Acquire) != 0 {
+    while PUBLISHED_SEND.current() != 0 {
         guard = SEND_CHANGED.wait(guard).unwrap_or_else(|e| e.into_inner());
     }
     ASYNC_SEND_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -4612,7 +4628,7 @@ struct PublicationTicket(bool);
 impl PublicationTicket {
     fn publish(mut self, number: u64) {
         // Called with LINE held, after the flight and all its writes enter it.
-        if number == 0 || PUBLISHED_SEND.compare_exchange(0, number, Ordering::Release, Ordering::Relaxed).is_err() {
+        if !PUBLISHED_SEND.begin(number) {
             fail(format_args!("overlapping independent sender reservations"));
         }
         self.0 = false;
@@ -4633,6 +4649,61 @@ enum PendingSend {
     Worker(PublicationTicket),
 }
 
+// The independent path no longer has a receiver whose disconnection would
+// reveal a worker panic. Never leave a published reservation waiting forever.
+struct WorkerSendGuard(bool);
+
+impl Drop for WorkerSendGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            tracing::error!("independent submission sender stopped before acknowledgement");
+            std::process::abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod async_sender_tests {
+    use super::*;
+
+    #[test]
+    fn one_reservation_at_a_time_and_exact_acknowledgement() {
+        let gate = SendPublication::new();
+        assert!(!gate.begin(0));
+        assert!(!gate.finish(0));
+        assert!(gate.begin(41));
+        assert!(!gate.begin(42));
+        assert!(!gate.finish(42));
+        assert_eq!(gate.current(), 41);
+        assert!(gate.finish(41));
+        assert_eq!(gate.current(), 0);
+        assert!(gate.begin(42));
+        assert!(!gate.finish(41));
+        assert!(gate.finish(42));
+    }
+
+    #[test]
+    fn publication_and_acknowledgement_cross_threads() {
+        let gate = SendPublication::new();
+        std::thread::scope(|scope| {
+            let (published, receive) = std::sync::mpsc::channel();
+            let (acked, confirmed) = std::sync::mpsc::channel();
+            let gate_ref = &gate;
+            let worker = scope.spawn(move || {
+                receive.recv().unwrap();
+                assert_eq!(gate_ref.current(), 7);
+                assert!(gate_ref.finish(7));
+                acked.send(()).unwrap();
+            });
+            assert!(gate.begin(7));
+            published.send(()).unwrap();
+            confirmed.recv().unwrap();
+            assert_eq!(gate.current(), 0);
+            worker.join().unwrap();
+        });
+    }
+}
+
 /// A worker can complete the D3D12 call before the caller finishes
 /// publishing metadata. It never waits for publication under QUEUE_ORDER
 /// or the submission lock; LINE's condition variable releases LINE.
@@ -4640,7 +4711,7 @@ fn acknowledge_worker(host: &Host, number: u64, plan: FencePlan, receipt: SendRe
     let sent_at = verify_send(plan, receipt);
     {
         let mut guard = line();
-        while PUBLISHED_SEND.load(Ordering::Acquire) != number {
+        while PUBLISHED_SEND.current() != number {
             guard = SEND_CHANGED.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -4654,7 +4725,9 @@ fn acknowledge_worker(host: &Host, number: u64, plan: FencePlan, receipt: SendRe
     };
     flight.sent_at = sent_at;
     flight.ready = true;
-    PUBLISHED_SEND.store(0, Ordering::Release);
+    if !PUBLISHED_SEND.finish(number) {
+        fail(format_args!("independent sender acknowledged the wrong reservation"));
+    }
     ASYNC_SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
     drop(guard);
     SEND_CHANGED.notify_all();
@@ -4735,6 +4808,7 @@ fn sender_thread() -> Option<&'static std::sync::mpsc::SyncSender<SendJob>> {
                     fail(format_args!("submission sender has no host"));
                 };
                 let SendJob { compare, mut submitted, queue, lists, ends, completion } = job;
+                let mut guard = WorkerSendGuard(matches!(&completion, SendCompletion::Worker(..)));
                 let started = std::time::Instant::now();
                 let result = record_and_send(host, compare, &mut submitted, queue, &lists, &ends);
                 let sent_at = crate::cardzones::sent_at();
@@ -4749,6 +4823,7 @@ fn sender_thread() -> Option<&'static std::sync::mpsc::SyncSender<SendJob>> {
                     }
                     SendCompletion::Worker(number, plan) => acknowledge_worker(host, number, plan, receipt),
                 }
+                guard.0 = false;
             }
         }).ok().map(|_| tx)
     }).as_ref()
@@ -6289,7 +6364,17 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
 pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
     let (address, bytes) = wait.place();
     {
-        let line = line();
+        let mut line = line();
+        // An independently published flight needs only the CPU send
+        // acknowledgement, not a GPU-wide settle, before inspecting marks.
+        if PUBLISHED_SEND.current() != 0 {
+            let started = std::time::Instant::now();
+            while PUBLISHED_SEND.current() != 0 {
+                line = SEND_CHANGED.wait(line).unwrap_or_else(|e| e.into_inner());
+            }
+            ASYNC_SEND_STATS[1].fetch_add(1, Ordering::Relaxed);
+            ASYNC_SEND_STATS[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         if line.line.is_empty() && line.in_hand.is_empty() {
             return None;
         }
@@ -10689,8 +10774,9 @@ impl Host {
             let plan = FencePlan::new(*submitted, queue, ends.len())
                 .unwrap_or_else(|| fail(format_args!("submission fence reservation overflow")));
             // With the opt-in worker, gather readback/flight metadata
-            // while the driver consumes the already-closed lists. No
-            // next title submission can start until this one is published.
+            // while the driver consumes the lists. In independent mode
+            // the next caller can prepare immutable metadata before the
+            // publication gate permits state-dependent submission work.
             let mut receipt = None;
             let compare = card.as_mut().and_then(|c| c.check_record.take());
             let ticket = if !own && sender_enabled() {
