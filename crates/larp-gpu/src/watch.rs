@@ -17,7 +17,7 @@
 //! A system call writing into a guarded block fails (none is known to).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -84,6 +84,106 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     ahead_asked: 0,
     kept: false,
 });
+
+/// Every journal mutation invalidates per-thread cached answers. Odd means
+/// a writer has the journal; even identifies a completed generation.
+/// Writers remain serialized, including GetWriteWatch(RESET).
+static JOURNAL_EPOCH: AtomicU64 = AtomicU64::new(0);
+static ANSWER_HITS: AtomicU64 = AtomicU64::new(0);
+static ANSWER_MISSES: AtomicU64 = AtomicU64::new(0);
+
+type Answer = (u64, Vec<(usize, u64)>);
+const ANSWER_CACHE_SLOTS: usize = 8;
+const ANSWER_CACHE_PAGES: usize = 128;
+
+struct CachedAnswer {
+    epoch: u64,
+    first: usize,
+    last: usize,
+    answer: Answer,
+}
+
+impl CachedAnswer {
+    fn matches(&self, epoch: u64, first: usize, last: usize) -> bool {
+        epoch & 1 == 0 && self.epoch == epoch && self.first == first && self.last == last
+    }
+}
+
+thread_local! {
+    static ANSWER_CACHE: std::cell::RefCell<std::collections::VecDeque<CachedAnswer>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn answer_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_JOURNAL_CACHE").is_ok_and(|v| v.trim() == "1"))
+}
+
+pub(crate) fn answer_cache_stats() -> Option<[u64; 2]> {
+    answer_cache_enabled().then(|| [
+        ANSWER_HITS.swap(0, Ordering::Relaxed),
+        ANSWER_MISSES.swap(0, Ordering::Relaxed),
+    ])
+}
+
+/// Cache only covered, small positive answers. A hit can linearize at its
+/// epoch load; a concurrent writer invalidates all subsequent hits before
+/// changing the journal. The cache owns its vectors, never journal pointers.
+/// On a miss the original shared lock remains authoritative.
+fn covered_answer(first: usize, last: usize) -> Option<Answer> {
+    let enabled = answer_cache_enabled();
+    if enabled {
+        let epoch = JOURNAL_EPOCH.load(Ordering::Acquire);
+        let cached = ANSWER_CACHE.with(|cache| {
+            cache.borrow().iter().find(|entry| entry.matches(epoch, first, last))
+                .map(|entry| entry.answer.clone())
+        });
+        if cached.is_some() {
+            ANSWER_HITS.fetch_add(1, Ordering::Relaxed);
+            return cached;
+        }
+        ANSWER_MISSES.fetch_add(1, Ordering::Relaxed);
+    }
+    let j = journal_read();
+    if !j.ahead_index.holds(first, last) {
+        return None;
+    }
+    let answer: Answer = (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect());
+    if enabled && answer.1.len() <= ANSWER_CACHE_PAGES {
+        // The read lock is held while sampling the generation: a writer
+        // cannot mutate the journal or begin a new generation here.
+        let epoch = JOURNAL_EPOCH.load(Ordering::Acquire);
+        if epoch & 1 == 0 {
+            ANSWER_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                cache.retain(|entry| entry.epoch == epoch);
+                if cache.len() == ANSWER_CACHE_SLOTS {
+                    cache.pop_front();
+                }
+                cache.push_back(CachedAnswer { epoch, first, last, answer: answer.clone() });
+            });
+        }
+    }
+    Some(answer)
+}
+
+#[cfg(test)]
+mod answer_cache_tests {
+    use super::*;
+
+    #[test]
+    fn exact_range_and_completed_epoch_required() {
+        let entry = CachedAnswer { epoch: 8, first: 4, last: 7, answer: (3, vec![(4, 2)]) };
+        assert!(entry.matches(8, 4, 7));
+        for epoch in [6, 7, 9, 10] {
+            assert!(!entry.matches(epoch, 4, 7));
+        }
+        assert!(!entry.matches(8, 4, 6));
+        assert!(!entry.matches(8, 3, 7));
+        assert!(!entry.matches(8, 5, 7));
+        assert_eq!(entry.answer, (3, vec![(4, 2)]));
+    }
+}
 
 /// Mirrors `Journal::kept` so callers can skip redundant `ask_ahead` /
 /// `ask_ahead_done` work without acquiring `GUARDS` or `JOURNAL`.
@@ -434,9 +534,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let j = journal_read();
-    j.ahead_index.holds(first, last)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    covered_answer(first, last)
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -451,17 +549,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Fast read-only path: when asked ahead for the submission, parallel
     // refresh threads share the journal without serializing on a mutex.
-    {
-        let j = journal_read();
-        if j.ahead_index.holds(first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
-        }
+    if let Some(answer) = covered_answer(first, last) {
+        return Some(answer);
     }
     let mut j = journal_write();
     let j = &mut *j;
@@ -655,8 +744,27 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
     g
 }
 
+/// Bracket mutations even on unwind. No cached answer points into the
+/// journal, and a new cache entry is sampled only under its read lock.
+struct JournalWrite(std::sync::RwLockWriteGuard<'static, Journal>);
+
+impl std::ops::Deref for JournalWrite {
+    type Target = Journal;
+    fn deref(&self) -> &Journal { &self.0 }
+}
+
+impl std::ops::DerefMut for JournalWrite {
+    fn deref_mut(&mut self) -> &mut Journal { &mut self.0 }
+}
+
+impl Drop for JournalWrite {
+    fn drop(&mut self) {
+        JOURNAL_EPOCH.fetch_add(1, Ordering::Release);
+    }
+}
+
 /// The write-watch journal, exclusive write lock taken.
-fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
+fn journal_write() -> JournalWrite {
     let g = match JOURNAL.try_write() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -673,7 +781,8 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
         }
     };
     crate::stall::took(1);
-    g
+    JOURNAL_EPOCH.fetch_add(1, Ordering::AcqRel);
+    JournalWrite(g)
 }
 
 /// Diagnostics, since the last frame-rate line: the time threads waited
