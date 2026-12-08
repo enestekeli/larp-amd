@@ -67,3 +67,5 @@ jobs:
           cargo test --locked -p larp-gpu --lib ask_coverage_tests
       - name: Submission copy ownership regression
         run: cargo test --locked -p larp-gpu --lib submit_prepare_tests
+      - name: Off-line compare packet and queue group regressions
+        run: cargo test --locked -p larp-gpu --lib offline_compare_tests
