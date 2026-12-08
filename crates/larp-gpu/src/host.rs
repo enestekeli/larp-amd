@@ -5886,12 +5886,67 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
 /// behind the submission lock), and the memory the pieces come down to.
 struct RelayFetch {
     list: Prelude,
+    copy: Option<RelayCopy>,
     fence: ID3D12Fence,
     event: HANDLE,
     /// The last value signalled on `fence`.
     sent: u64,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
+}
+
+/// Dedicated fallback readback queue; private gates never change title
+/// submission fence values or allow reads racing a subsequent GPU write.
+struct RelayCopy {
+    queue: ID3D12CommandQueue,
+    gates: [ID3D12Fence; 3],
+}
+
+fn relay_copy_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RELAY_COPY").is_ok_and(|s| s.trim() == "1"))
+}
+
+// Used only around queue operations that do not already hold QUEUE_ORDER.
+// Never hold this guard while waiting on CPU completion or acquiring LINE.
+fn relay_copy_order() -> Option<std::sync::MutexGuard<'static, u64>> {
+    relay_copy_enabled().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayCopyStep {
+    SignalGate(usize),
+    WaitGate(usize),
+    Fetch,
+    WaitFetch(usize),
+}
+
+/// Enqueue all three source signals before any return wait. This prevents
+/// a wait cycle and ensures later writes cannot race the fetch. Only the
+/// queue-order lock is held, never the submission lock or a CPU fence wait.
+fn relay_copy_steps(mut emit: impl FnMut(RelayCopyStep) -> windows::core::Result<()>) -> windows::core::Result<()> {
+    for q in 0..3 { emit(RelayCopyStep::SignalGate(q))?; }
+    for q in 0..3 { emit(RelayCopyStep::WaitGate(q))?; }
+    emit(RelayCopyStep::Fetch)?;
+    for q in 0..3 { emit(RelayCopyStep::WaitFetch(q))?; }
+    Ok(())
+}
+
+#[cfg(test)]
+mod relay_copy_tests {
+    use super::*;
+
+    #[test]
+    fn all_source_signals_precede_fetch_and_return_waits() {
+        use RelayCopyStep::*;
+        let mut seen = Vec::new();
+        relay_copy_steps(|step| { seen.push(step); Ok(()) }).unwrap();
+        assert_eq!(seen, [
+            SignalGate(0), SignalGate(1), SignalGate(2),
+            WaitGate(0), WaitGate(1), WaitGate(2), Fetch,
+            WaitFetch(0), WaitFetch(1), WaitFetch(2),
+        ]);
+    }
 }
 
 /// The thread that lands flights ([`late`]): as soon as the card has run
@@ -6868,6 +6923,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    let _relay_order = relay_copy_order();
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
@@ -6946,6 +7002,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    let _relay_order = relay_copy_order();
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
@@ -7114,6 +7171,7 @@ impl Host {
                             emit_run(&list, run, &mut local);
                         }
                         list.Close()?;
+                        let _relay_order = relay_copy_order();
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })
@@ -7145,6 +7203,7 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, run, &mut local);
                     list.Close()?;
+                    let _relay_order = relay_copy_order();
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })
@@ -7351,6 +7410,7 @@ impl Host {
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
+                        let _relay_order = relay_copy_order();
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
@@ -7498,6 +7558,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    let _relay_order = relay_copy_order();
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
@@ -7591,6 +7652,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    let _relay_order = relay_copy_order();
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
@@ -8206,14 +8268,47 @@ impl Host {
     }
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
+    fn make_relay_copy(&self) -> windows::core::Result<(Prelude, RelayCopy)> {
+        // SAFETY: creating independent queue, allocator, list and fences.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+            list.Close()?;
+            let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })?;
+            let gates: [ID3D12Fence; 3] = [
+                self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+            ];
+            Ok(((allocator, list), RelayCopy { queue, gates }))
+        }
+    }
+
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
-        let list = self.own_pair()?;
+        let copying = relay_copy_enabled().then(|| self.make_relay_copy()).and_then(|made| match made {
+            Ok(copy) => {
+                tracing::info!("relay: dedicated gated COPY readback queue");
+                Some(copy)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "relay: COPY queue unavailable; retaining graphics fallback");
+                None
+            }
+        });
+        let (list, copy) = match copying {
+            Some((list, copy)) => (list, Some(copy)),
+            None => (self.own_pair()?, None),
+        };
         // SAFETY: plain objects of our own.
         unsafe {
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             let event = CreateEventW(None, false, false, None).ok()?;
             Some(RelayFetch {
                 list,
+                copy,
                 fence,
                 event,
                 sent: 0,
@@ -8282,8 +8377,11 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
-                graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
-                graphics.Signal(fence, sent)?;
+                {
+                    let _relay_order = relay_copy_order();
+                    graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                    graphics.Signal(fence, sent)?;
+                }
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
@@ -8404,6 +8502,7 @@ impl Host {
         };
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
+        let copying = f.copy.as_ref();
         let waiting = std::time::Instant::now();
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
@@ -8425,6 +8524,23 @@ impl Host {
                 // go behind it ([`Host::behind_fetch`]), so it never reads
                 // a piece a later flight is writing.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(copy) = copying {
+                    let sources = [&self.queues[crate::queues::GRAPHICS], &self.queues[crate::queues::COMPUTE], &self.copy_queue];
+                    relay_copy_steps(|step| match step {
+                        RelayCopyStep::SignalGate(q) => sources[q].Signal(&copy.gates[q], sent),
+                        RelayCopyStep::WaitGate(q) => copy.queue.Wait(&copy.gates[q], sent),
+                        RelayCopyStep::Fetch => {
+                            copy.queue.ExecuteCommandLists(&lists);
+                            copy.queue.Signal(&fence, sent)
+                        }
+                        RelayCopyStep::WaitFetch(q) => sources[q].Wait(&fence, sent),
+                    })?;
+                    let after = *order;
+                    drop(order);
+                    fence.SetEventOnCompletion(sent, event)?;
+                    wait_card(event, "the relay's dedicated copy fetch");
+                    return Ok(after);
+                }
                 let graphics = &self.queues[crate::queues::GRAPHICS];
                 self.order(
                     crate::queues::GRAPHICS,
@@ -9123,6 +9239,7 @@ impl Host {
         } else {
             self.sends_made.store(true, Ordering::Relaxed);
         }
+        let _relay_order = relay_copy_order();
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
@@ -9368,9 +9485,12 @@ impl Host {
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
-        unsafe {
-            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
+        {
+            let _relay_order = relay_copy_order();
+            unsafe {
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
+            }
         }
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
@@ -9921,9 +10041,11 @@ impl Host {
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
-                let _order = (queue == crate::queues::COMPUTE).then(|| {
+                let _order = (queue == crate::queues::COMPUTE || relay_copy_enabled()).then(|| {
                     let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                    self.behind_fetch();
+                    if queue == crate::queues::COMPUTE {
+                        self.behind_fetch();
+                    }
                     order
                 });
                 // The compare list in a call of its own (see `check_at`).
