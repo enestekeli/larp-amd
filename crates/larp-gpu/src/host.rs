@@ -4310,6 +4310,64 @@ fn sender_enabled() -> bool {
 
 type SendResult = windows::core::Result<(Vec<u64>, u64)>;
 
+/// Precalculate the exact values that send_groups will signal. Reservation
+/// is local to a held submission lock, never an already-signalled value.
+#[derive(Clone, Copy, Debug)]
+struct FencePlan {
+    before: [u64; 2],
+    queue: usize,
+    groups: usize,
+    last: u64,
+}
+
+impl FencePlan {
+    fn new(before: [u64; 2], queue: usize, groups: usize) -> Option<Self> {
+        let last = before.get(queue)?.checked_add(u64::try_from(groups).ok()?.checked_add(1)?)?;
+        Some(Self { before, queue, groups, last })
+    }
+
+    fn mark(self, group: usize) -> u64 {
+        if group < self.groups {
+            self.before[self.queue] + group as u64 + 1
+        } else {
+            self.last
+        }
+    }
+
+    fn after(self) -> [u64; 2] {
+        let mut after = self.before;
+        after[self.queue] = self.last;
+        after
+    }
+
+    fn matches(self, submitted: [u64; 2], marks: &[u64], last: u64) -> bool {
+        submitted == self.after() && last == self.last && marks.len() == self.groups
+            && marks.iter().enumerate().all(|(i, &mark)| mark == self.mark(i))
+    }
+}
+
+fn publish_before_send() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| sender_enabled()
+        && std::env::var("LARP_SUBMIT_PUBLISH").is_ok_and(|s| s.trim() == "1"))
+}
+
+fn verify_send(plan: FencePlan, receipt: SendReceipt) -> crate::cardzones::Sending {
+    let (marks, last) = receipt.result.unwrap_or_else(|e|
+        fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")));
+    if !plan.matches(receipt.submitted, &marks, last) {
+        fail(format_args!("submission sender returned fence values outside its reservation"));
+    }
+    receipt.sent_at
+}
+
+fn join_sender(ticket: SenderTicket) -> SendReceipt {
+    let waiting = std::time::Instant::now();
+    let receipt = ticket.join();
+    SENDER_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+    receipt
+}
+
 struct SendReceipt {
     submitted: [u64; 2],
     result: SendResult,
@@ -4392,6 +4450,19 @@ mod sender_plan_tests {
     use super::*;
 
     #[test]
+    fn fence_reservation_preserves_other_queue_and_group_marks() {
+        let plan = FencePlan::new([5, 18], 1, 2).unwrap();
+        assert_eq!(plan.after(), [5, 21]);
+        assert_eq!([plan.mark(0), plan.mark(1), plan.mark(2), plan.mark(99)], [19, 20, 21, 21]);
+        assert!(plan.matches([5, 21], &[19, 20], 21));
+        assert!(!plan.matches([6, 21], &[19, 20], 21));
+        assert!(!plan.matches([5, 21], &[20, 19], 21));
+        assert!(!plan.matches([5, 21], &[19], 21));
+        assert!(FencePlan::new([u64::MAX, 0], 0, 0).is_none());
+        assert!(FencePlan::new([0, 0], 2, 0).is_none());
+    }
+
+    #[test]
     fn compare_keeps_its_own_group_and_final_signal_is_not_duplicated() {
         assert_eq!(late_group_ends(vec![2, 6], Some(4), 6), vec![2, 4]);
         assert_eq!(late_group_ends(vec![2, 4], Some(4), 5), vec![2, 4]);
@@ -4403,6 +4474,8 @@ mod sender_plan_tests {
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
+    /// When prepublished, the caller must acknowledge the sender before landing.
+    pending: Option<(SenderTicket, FencePlan)>,
     /// Its number among the submissions started.
     number: u64,
     /// The host queue its lists went to (`crate::queues`), and the value
@@ -4433,6 +4506,8 @@ struct Sent {
 /// host lists, taken from the title's (which it may reset meanwhile), and
 /// what is to be done once it has run.
 struct Flight {
+    /// False only for a prepublished flight awaiting its send receipt.
+    ready: bool,
     number: u64,
     /// The host queue its lists run on (`crate::queues`), and the value
     /// signalled on that queue's fence behind them.
@@ -5812,6 +5887,11 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
         if line.line.is_empty() && line.in_hand.is_empty() {
             return None;
         }
+        if line.line.iter().any(|item| matches!(item, Late::Run(f) if !f.ready)) {
+            drop(line);
+            settle_now(WHY_VALUE);
+            return wait.met().then_some([0; 2]);
+        }
         let mut unsure = touches(&line.written, address, address + bytes);
         // (With the relay: first the writes of flights being landed, which
         // the card has run.)
@@ -6084,8 +6164,16 @@ fn relay_worker() {
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 // Inspect only the completed prefix; no temporary fence
                 // vector and no walk of the unfinished tail.
-                let n = landable(line.line.iter().map(flight_fence), completed);
+                let n = landable(line.line.iter()
+                    .take_while(|item| !matches!(item, Late::Run(f) if !f.ready))
+                    .map(flight_fence), completed);
                 if n == 0 {
+                    if matches!(line.line.front(), Some(Late::Run(f)) if !f.ready) {
+                        // Publication precedes the receipt. Do not even
+                        // register a GPU fence wait until the send is confirmed.
+                        line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
                     // The first thing is a flight the card has not run.
                     break Err(line.line.front().and_then(flight_fence).unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
@@ -9547,6 +9635,8 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        let pending = sent.pending;
+        let number = sent.number;
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -9572,7 +9662,8 @@ impl Host {
             in_air_changed(written, by_copy);
             *flying += order.len();
             items.push_back(Late::Run(Flight {
-                number: sent.number,
+                ready: pending.is_none(),
+                number,
                 queue: sent.queue,
                 fence: sent.fence,
                 lists,
@@ -9590,6 +9681,24 @@ impl Host {
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
+        if let Some((ticket, plan)) = pending {
+            // No line lock while joining. This caller still owns the
+            // submission lock; the worker must never acquire it.
+            let sent_at = verify_send(plan, join_sender(ticket));
+            self.card_sent(queue);
+            {
+                let mut line = line();
+                let Some(flight) = line.line.iter_mut().find_map(|item| match item {
+                    Late::Run(f) if f.number == number => Some(f),
+                    _ => None,
+                }) else {
+                    fail(format_args!("prepublished flight disappeared before sender acknowledgement"));
+                };
+                flight.sent_at = sent_at;
+                flight.ready = true;
+            }
+            RELAY_MOVED.notify_one();
+        }
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
@@ -9658,6 +9767,7 @@ impl Host {
             in_air_changed(written, by_copy);
             *flying += 1;
             items.push_back(Late::Run(Flight {
+                ready: true,
                 number,
                 queue: sent.queue,
                 fence: sent.fence,
@@ -10165,6 +10275,8 @@ impl Host {
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let ends = late_group_ends(ends, check_at, lists.len());
+            let plan = FencePlan::new(*submitted, queue, ends.len())
+                .unwrap_or_else(|| fail(format_args!("submission fence reservation overflow")));
             // With the opt-in worker, gather readback/flight metadata
             // while the driver consumes the already-closed lists. No
             // next title submission can start until this one is published.
@@ -10203,33 +10315,34 @@ impl Host {
                         (at, at.saturating_add(span))
                     }));
             }
-            let receipt = match ticket {
-                Some(ticket) => {
-                    let waiting = std::time::Instant::now();
-                    let receipt = ticket.join();
-                    SENDER_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    receipt
-                }
-                None => receipt.expect("inline submission has a receipt"),
-            };
-            *submitted = receipt.submitted;
-            self.card_sent(queue);
-            crate::submitzones::to(crate::submitzones::Place::After);
-            let (marks, fence) = match receipt.result {
-                Ok(sent) => sent,
-                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
-            };
-            // Each write counts from the signal behind its list's group.
+            // Compute all bottom-of-pipe marks from the reservation,
+            // independently of the worker's progress.
             let mut writes = Vec::new();
             for (l, &group) in runs.iter().zip(&groups_of) {
-                let mark = marks.get(group).copied().unwrap_or(fence);
+                let mark = plan.mark(group);
                 writes.extend(l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
             }
+            let (pending, sent_at) = match ticket {
+                Some(ticket) if publish_before_send() => (Some((ticket, plan)), crate::cardzones::Sending::default()),
+                ticket => {
+                    let receipt = match ticket {
+                        Some(ticket) => join_sender(ticket),
+                        None => receipt.expect("inline submission has a receipt"),
+                    };
+                    let sent_at = verify_send(plan, receipt);
+                    self.card_sent(queue);
+                    (None, sent_at)
+                }
+            };
+            *submitted = plan.after();
+            let fence = plan.last;
+            crate::submitzones::to(crate::submitzones::Place::After);
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
             let sent = Sent {
+                pending,
                 number: this_submission,
                 queue,
                 fence,
@@ -10240,7 +10353,7 @@ impl Host {
                 writes,
                 touch,
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
-                sent_at: receipt.sent_at,
+                sent_at,
             };
             working(was_working);
             return Some((submitted, sent));
