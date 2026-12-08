@@ -128,6 +128,10 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         self.policy.reserve(self.budget)
     }
+
+    pub(crate) fn kept_cap(&self, explicit: Option<u64>) -> Option<u64> {
+        self.policy.kept_cap(self.budget, explicit)
+    }
 }
 
 /// How long figures are held when no frame begins (a load).
@@ -141,10 +145,12 @@ struct Look {
     figures: Option<Figures>,
     heaps: u64,
     placed_since: u64,
+    // In-flight growth permits survive budget sample resets.
+    pending_growth: u64,
     pressure: crate::memory_policy::Pressure,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed_since: 0, pressure: crate::memory_policy::Pressure { host: false, shared: false } });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed_since: 0, pending_growth: 0, pressure: crate::memory_policy::Pressure { host: false, shared: false } });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -240,10 +246,37 @@ pub fn texture_drop_status() -> String {
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
-pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+pub(crate) struct Growth {
+    pub(crate) allowed: bool,
+    reserved: u64,
+}
+
+impl Drop for Growth {
+    fn drop(&mut self) {
+        if self.reserved != 0 {
+            let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            l.pending_growth -= self.reserved;
+        }
+    }
+}
+
+/// Reserve optional heap growth through the allocator call, including
+/// unwind. Required allocations still have the allocator's fallback.
+pub(crate) fn growth(bytes: u64) -> Growth {
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (Some(f), at_look) = look_locked(&mut l) else {
+        return Growth { allowed: true, reserved: 0 };
+    };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    crate::memory_policy::can_admit(f.used, grown, bytes, f.target())
+    let already = if f.policy.enabled {
+        crate::memory_policy::outstanding(grown, l.placed_since, l.pending_growth)
+    } else {
+        grown
+    };
+    let allowed = crate::memory_policy::can_admit(f.used, already, bytes, f.target());
+    let reserved = if allowed && f.policy.enabled { bytes } else { 0 };
+    l.pending_growth += reserved;
+    Growth { allowed, reserved }
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -258,7 +291,13 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (Some(f), _) = look_locked(&mut l) else { return true };
     let limit = if f.policy.enabled { f.policy.placement_limit(f.budget) } else { f.budget / 10 * 8 };
-    let may = crate::memory_policy::can_admit(f.used, l.placed_since, bytes, limit);
+    let already = if f.policy.enabled {
+        let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(l.heaps));
+        crate::memory_policy::outstanding(grown, l.placed_since, l.pending_growth)
+    } else {
+        l.placed_since
+    };
+    let may = crate::memory_policy::can_admit(f.used, already, bytes, limit);
     if may {
         l.placed_since += bytes;
     }

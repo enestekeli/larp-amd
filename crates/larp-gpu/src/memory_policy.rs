@@ -55,6 +55,19 @@ impl Policy {
         }
     }
 
+    /// Bound idle texture retention, not live textures or pending GPU work.
+    pub(crate) fn kept_cap(self, budget: u64, explicit: Option<u64>) -> Option<u64> {
+        if !self.enabled {
+            return explicit;
+        }
+        let auto = if self.pressure.host || self.pressure.shared {
+            (budget / 32).min(256 * MIB)
+        } else {
+            (budget / 8).min(GIB)
+        };
+        Some(explicit.map_or(auto, |cap| cap.min(auto)))
+    }
+
     pub(crate) fn placement_limit(self, budget: u64) -> u64 {
         // A RAM-only shortage should not force more optional copies into RAM
         // while there is room on the card. Shared spill instead stays conservative.
@@ -81,6 +94,13 @@ pub(crate) fn host_headroom() -> (Option<u64>, Option<u64>) {
         return (None, None);
     }
     (Some(m.ullAvailPhys), Some(m.ullAvailPageFile))
+}
+
+/// Estimate unreflected growth conservatively. A pending allocation may
+/// already be visible to DXGI; temporary double counting is safer than
+/// admitting another copy using the same headroom.
+pub(crate) fn outstanding(grown: u64, placed: u64, pending: u64) -> u64 {
+    grown.saturating_add(placed).saturating_add(pending)
 }
 
 #[cfg(test)]
@@ -110,6 +130,31 @@ mod tests {
         assert!(tight.placement_limit(b) <= tight.target(b));
         assert!(tight.placement_limit(b) >= normal.placement_limit(b));
         assert_eq!(normal.target(0), 0);
+    }
+
+    #[test]
+    fn idle_cache_cap_keeps_explicit_limit_and_shrinks_under_pressure() {
+        let b = 11 * GIB;
+        let stock = Policy::default();
+        let normal = Policy { enabled: true, pressure: Pressure::default() };
+        let tight = Policy { enabled: true, pressure: Pressure { host: false, shared: true } };
+        assert_eq!(stock.kept_cap(b, None), None);
+        assert_eq!(stock.kept_cap(b, Some(2 * GIB)), Some(2 * GIB));
+        assert_eq!(normal.kept_cap(b, None), Some(GIB));
+        assert_eq!(tight.kept_cap(b, None), Some(256 * MIB));
+        assert_eq!(tight.kept_cap(b, Some(0)), Some(0));
+        assert_eq!(normal.kept_cap(b, Some(128 * MIB)), Some(128 * MIB));
+        assert_eq!(normal.kept_cap(0, None), Some(0));
+    }
+
+    #[test]
+    fn pending_growth_competes_with_other_card_copies() {
+        let budget = 10 * GIB;
+        let used = 8 * GIB;
+        let pending = outstanding(512 * MIB, 512 * MIB, 768 * MIB);
+        assert!(can_admit(used, pending, 256 * MIB, budget));
+        assert!(!can_admit(used, pending, 257 * MIB, budget));
+        assert_eq!(outstanding(u64::MAX, 1, 1), u64::MAX);
     }
 
     #[test]

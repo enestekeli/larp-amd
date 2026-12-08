@@ -1600,6 +1600,7 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    looked_at: Option<std::time::Instant>,
 }
 
 impl Store {
@@ -1685,10 +1686,15 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == frame {
+        let now = std::time::Instant::now();
+        if self.looked == frame
+            && (!crate::memory_policy::enabled()
+                || self.looked_at.is_some_and(|at| now.duration_since(at).as_millis() < 50))
+        {
             return;
         }
         self.looked = frame;
+        self.looked_at = Some(now);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             while self.drop_oldest(frame).is_some() {}
@@ -1699,7 +1705,7 @@ impl Store {
         // `LARP_KEPT_MIPS_MB`: no more than that kept, whatever the heaps'
         // free space says (it counts every pool's holes, which a texture of
         // another size does not fit: #889).
-        if let Some(cap) = kept_cap() {
+        if let Some(cap) = f.kept_cap(kept_cap()) {
             while self.kept_bytes > cap {
                 if self.drop_oldest(frame).is_none() {
                     break;
@@ -1707,15 +1713,15 @@ impl Store {
             }
         }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
+        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        let mut free = heaps.saturating_sub(taken).saturating_add(going);
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            free = free.saturating_add(bytes);
         }
     }
 
