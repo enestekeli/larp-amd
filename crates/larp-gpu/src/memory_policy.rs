@@ -76,6 +76,21 @@ impl Policy {
     }
 }
 
+/// A launch-time streaming limit for the explicit 12 GiB profile. Do not
+/// change the title's live budget: its jobs may retry refused requests.
+pub(crate) fn stream_budget(process: u64, physical: u64) -> Option<u64> {
+    if physical < 10 * GIB || physical > 13 * GIB || process < 3 * GIB {
+        return None;
+    }
+    Some((process.min(physical) / 5 * 2).min(4608 * MIB) & !0xffff)
+}
+
+/// Reserve a pool counter without transiently exceeding its cap.
+pub(crate) fn reserve_counter(counter: &std::sync::atomic::AtomicU64, bytes: u64, limit: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    counter.fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes).filter(|&n| n <= limit)).is_ok()
+}
+
 pub(crate) fn can_admit(used: u64, already: u64, bytes: u64, limit: u64) -> bool {
     used.checked_add(already).and_then(|n| n.checked_add(bytes)).is_some_and(|n| n <= limit)
 }
@@ -155,6 +170,28 @@ mod tests {
         assert!(can_admit(used, pending, 256 * MIB, budget));
         assert!(!can_admit(used, pending, 257 * MIB, budget));
         assert_eq!(outstanding(u64::MAX, 1, 1), u64::MAX);
+    }
+
+    #[test]
+    fn stream_budget_is_bounded_and_only_for_12_gib_class() {
+        assert_eq!(stream_budget(12 * GIB, 12 * GIB), Some(4608 * MIB));
+        assert_eq!(stream_budget(10 * GIB, 12 * GIB), Some(4 * GIB));
+        assert_eq!(stream_budget(0, 12 * GIB), None);
+        assert_eq!(stream_budget(2 * GIB, 12 * GIB), None);
+        assert_eq!(stream_budget(8 * GIB, 8 * GIB), None);
+        assert_eq!(stream_budget(10 * GIB, 16 * GIB), None);
+    }
+
+    #[test]
+    fn pool_counter_never_exceeds_limit_under_contention() {
+        let count = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| { let _ = reserve_counter(&count, 1, 8); });
+            }
+        });
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 8);
+        assert!(!reserve_counter(&count, u64::MAX, u64::MAX));
     }
 
     #[test]

@@ -249,7 +249,12 @@ fn lower_budget() {
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
+    let asked = if asked == 0 && crate::memory_policy::enabled() {
+        crate::memory_policy::stream_budget(process, physical)
+            .unwrap_or_else(|| auto_stream_budget(asked, process, physical))
+    } else {
+        auto_stream_budget(asked, process, physical)
+    };
     if asked == 0 {
         return;
     }

@@ -25,3 +25,5 @@ jobs:
         run: cargo test --locked -p larp-gpu --lib memory_policy::tests
       - name: Mip cache settings regression tests
         run: cargo test --locked -p larp-gpu --lib kept_cap_tests
+      - name: Pager stream-budget regression
+        run: cargo test --locked -p larp-gpu --lib auto_stream_budget

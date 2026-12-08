@@ -28,7 +28,7 @@
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
 //!   free space of the layer's heaps);
 //! - what can be placed in the PC's memory instead is placed there
-//!   ([`may_place`], asked when a copy is made);
+//!   ([`placement`], asked when a copy is made);
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
@@ -147,10 +147,11 @@ struct Look {
     placed_since: u64,
     // In-flight growth permits survive budget sample resets.
     pending_growth: u64,
+    pending_place: u64,
     pressure: crate::memory_policy::Pressure,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed_since: 0, pending_growth: 0, pressure: crate::memory_policy::Pressure { host: false, shared: false } });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed_since: 0, pending_growth: 0, pending_place: 0, pressure: crate::memory_policy::Pressure { host: false, shared: false } });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -269,7 +270,7 @@ pub(crate) fn growth(bytes: u64) -> Growth {
     };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
     let already = if f.policy.enabled {
-        crate::memory_policy::outstanding(grown, l.placed_since, l.pending_growth)
+        crate::memory_policy::outstanding(grown, l.placed_since, l.pending_growth.saturating_add(l.pending_place))
     } else {
         grown
     };
@@ -285,23 +286,50 @@ pub(crate) fn growth(bytes: u64) -> Growth {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
-pub(crate) fn may_place(bytes: u64) -> bool {
-    // A sample reset and every admission share this lock: concurrent callers
-    // cannot both spend the same budget headroom.
+pub(crate) struct Placement {
+    reserved: u64,
+    committed: bool,
+}
+
+impl Placement {
+    /// Transfer the reservation to the current sample only after the
+    /// allocation succeeds. Failure or unwind returns the reservation.
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Placement {
+    fn drop(&mut self) {
+        if self.reserved != 0 {
+            let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            l.pending_place -= self.reserved;
+            if self.committed {
+                l.placed_since = l.placed_since.saturating_add(self.reserved);
+            }
+        }
+    }
+}
+
+/// A placement permit keeps its charge across sample resets until the
+/// host resource has actually been created. Never hold LOOK during D3D calls.
+pub(crate) fn placement(bytes: u64) -> Option<Placement> {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (Some(f), _) = look_locked(&mut l) else { return true };
+    let (Some(f), _) = look_locked(&mut l) else {
+        return Some(Placement { reserved: 0, committed: false });
+    };
     let limit = if f.policy.enabled { f.policy.placement_limit(f.budget) } else { f.budget / 10 * 8 };
     let already = if f.policy.enabled {
         let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(l.heaps));
-        crate::memory_policy::outstanding(grown, l.placed_since, l.pending_growth)
+        crate::memory_policy::outstanding(grown, l.placed_since, l.pending_growth.saturating_add(l.pending_place))
     } else {
-        l.placed_since
+        l.placed_since.saturating_add(l.pending_place)
     };
-    let may = crate::memory_policy::can_admit(f.used, already, bytes, limit);
-    if may {
-        l.placed_since += bytes;
+    if !crate::memory_policy::can_admit(f.used, already, bytes, limit) {
+        return None;
     }
-    may
+    l.pending_place += bytes;
+    Some(Placement { reserved: bytes, committed: false })
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
