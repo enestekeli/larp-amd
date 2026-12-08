@@ -82,3 +82,22 @@ jobs:
           cargo test --locked -p larp-gpu --lib give_back_counts_and_empties_only_taken_slots
       - name: Upstream native compiler guard regression
         run: cargo test --locked -p larp-gpu --lib seh_guard_passes_normal_return
+      - name: DirectStorage SSD parallel handle regressions
+        run: |
+          cargo test --locked -p larp-hle --lib concurrent_reads_of_a_file_take_handles_of_their_own
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-hle --lib only_a_drive_known_not_to_seek_reads_side_by_side
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-hle --lib a_file_that_cannot_be_reopened_reads_through_its_own_handle
+      - name: Fence ownership across held and late queue operations
+        run: |
+          cargo test --locked -p larp-gpu --lib held_fence_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib late_signal_tests
+      - name: Buffer registry and copyback regressions
+        run: |
+          cargo test --locked -p larp-gpu --lib object_scratch_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib source_dedup_tests
+      - name: LOD hold regression
+        run: cargo test --locked -p larp-hle --lib the_lod_hold_corrects_only_a_differing_value_and_says_it_sixteen_times
