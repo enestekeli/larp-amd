@@ -5306,7 +5306,7 @@ fn collect_card_steps(runs: &[&HostList]) -> Vec<CardStepItem> {
     for (i, list) in runs.iter().enumerate() {
         for step in &list.deferred().copies {
             let at = step as *const Step as usize;
-            let item = |kind, from, len, src, shadow| CardStepItem { list: i, at, kind, from, to: from + len, src, shadow };
+            let item = |kind, from: usize, len: usize, src, shadow| CardStepItem { list: i, at, kind, from, to: from.saturating_add(len), src, shadow };
             items.push(match step {
                 &Step::Copy(dst, src, len, _) => item(0, dst, len, src, None),
                 &Step::Fill(dst, src, len, _) => item(1, src, len, dst, None),
@@ -9946,8 +9946,6 @@ impl Host {
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
         #[cfg(feature = "diagnostics")]
-        let called = std::time::Instant::now();
-        #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
@@ -9966,6 +9964,9 @@ impl Host {
         };
         // State-dependent preparation and copy-back remain serialized:
         // snapshots and declared writes are per host copy, not submission.
+        // Do not charge the opt-in preparation stage as lock contention.
+        #[cfg(feature = "diagnostics")]
+        let called = std::time::Instant::now();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
