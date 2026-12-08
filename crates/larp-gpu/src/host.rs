@@ -6,7 +6,8 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -4063,8 +4064,39 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+fn landable(line: impl IntoIterator<Item = Option<(usize, u64)>>, completed: [u64; 2]) -> usize {
+    line.into_iter().take_while(|f| f.is_none_or(|(q, value)| value <= completed[q])).count()
+}
+
+fn flight_fence(item: &Late) -> Option<(usize, u64)> {
+    match item {
+        Late::Run(flight) => Some((flight.queue, flight.fence)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod relay_prefix_tests {
+    use super::landable;
+
+    #[test]
+    fn does_not_pass_an_unfinished_flight_on_either_queue() {
+        let items = [Some((0, 4)), None, Some((1, 7)), None, Some((0, 5)), None];
+        assert_eq!(landable(items, [3, 99]), 0);
+        assert_eq!(landable(items, [99, 6]), 2);
+        assert_eq!(landable(items, [4, 7]), 4);
+        assert_eq!(landable(items, [5, 7]), 6);
+        assert_eq!(landable([None, None], [0, 0]), 2);
+        assert_eq!(landable([], [0, 0]), 0);
+    }
+
+    #[test]
+    fn stops_inspecting_at_first_blocked_fence() {
+        let mut visited = 0;
+        let items = [Some((0, 1)), None, Some((1, 2)), Some((0, 3))];
+        assert_eq!(landable(items.into_iter().inspect(|_| visited += 1), [1, 1]), 2);
+        assert_eq!(visited, 3);
+    }
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -4620,7 +4652,7 @@ enum Late {
 }
 
 struct Line {
-    line: Vec<Late>,
+    line: VecDeque<Late>,
     /// The title memory the flights' shaders and read-backs may write
     /// (address, end), in order and joined.
     written: Vec<(usize, usize)>,
@@ -4656,7 +4688,7 @@ struct Line {
 unsafe impl Send for Line {}
 
 static LINE: Mutex<Line> = Mutex::new(Line {
-    line: Vec::new(),
+    line: VecDeque::new(),
     written: Vec::new(),
     by_copy: Vec::new(),
     lists: 0,
@@ -5652,7 +5684,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push_back(Late::Signal(fence, value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -5893,20 +5925,14 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                // Inspect only the completed prefix; no temporary fence
+                // vector and no walk of the unfinished tail.
+                let n = landable(line.line.iter().map(flight_fence), completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                    break Err(line.line.front().and_then(flight_fence).unwrap_or((crate::queues::GRAPHICS, 0)));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -8662,17 +8688,23 @@ impl Host {
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
                 let mut back: Vec<Declared> = Vec::new();
+                let mut index: FastMap<usize, usize> = FastMap::default();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        match index.get(&key).copied() {
+                            Some(i) => {
+                                let all = &mut back[i].1;
                                 for range in ranges {
                                     if !all.contains(range) {
                                         all.push(*range);
                                     }
                                 }
                             }
-                            None => back.push((shadow.clone(), ranges.clone())),
+                            None => {
+                                index.insert(key, back.len());
+                                back.push((shadow.clone(), ranges.clone()));
+                            }
                         }
                     }
                 }
@@ -9296,7 +9328,7 @@ impl Host {
             );
             in_air_changed(written, by_copy);
             *flying += order.len();
-            items.push(Late::Run(Flight {
+            items.push_back(Late::Run(Flight {
                 number: sent.number,
                 queue: sent.queue,
                 fence: sent.fence,
@@ -9379,7 +9411,7 @@ impl Host {
             );
             in_air_changed(written, by_copy);
             *flying += 1;
-            items.push(Late::Run(Flight {
+            items.push_back(Late::Run(Flight {
                 number,
                 queue: sent.queue,
                 fence: sent.fence,

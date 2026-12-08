@@ -52,3 +52,5 @@ jobs:
         run: cargo test --locked -p larp-gpu --lib ahead_index_tests
       - name: Present queue limit regression
         run: cargo test --locked -p larp-gpu --lib present_ahead_tests
+      - name: Relay queue prefix ordering regression
+        run: cargo test --locked -p larp-gpu --lib relay_prefix_tests
