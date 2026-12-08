@@ -58,3 +58,5 @@ jobs:
         run: cargo test --locked -p larp-gpu --lib relay_copy_tests
       - name: Sender command group regression
         run: cargo test --locked -p larp-gpu --lib sender_plan_tests
+      - name: Late submission watermark regression
+        run: cargo test --locked -p larp-gpu --lib late_limit_tests
