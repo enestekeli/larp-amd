@@ -5288,11 +5288,120 @@ static CARD_ORDER: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atom
 /// written since the copy took it), at `kind * 3 + why`.
 static RECHECK: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
+// Owned metadata of closed title lists. No GPU work, journal access or
+// queue ordering is performed while collecting it. Step keys are used
+// only for the still-owned recording, never dereferenced from this copy.
+struct CardStepItem {
+    list: usize,
+    at: usize,
+    kind: u8,
+    from: usize,
+    to: usize,
+    src: usize,
+    shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+}
+
+fn collect_card_steps(runs: &[&HostList]) -> Vec<CardStepItem> {
+    let mut items: Vec<CardStepItem> = Vec::new();
+    for (i, list) in runs.iter().enumerate() {
+        for step in &list.deferred().copies {
+            let at = step as *const Step as usize;
+            let item = |kind, from, len, src, shadow| CardStepItem { list: i, at, kind, from, to: from + len, src, shadow };
+            items.push(match step {
+                &Step::Copy(dst, src, len, _) => item(0, dst, len, src, None),
+                &Step::Fill(dst, src, len, _) => item(1, src, len, dst, None),
+                Step::Refresh(shadow, address, len, _) => item(2, *address, *len, 0, Some(shadow.clone())),
+                Step::Exact(shadow, address, len, _) => item(3, *address, *len, 0, Some(shadow.clone())),
+                &Step::HostRead(src, len, _) => item(3, src, len, 0, None),
+                Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Some(shadow.clone())),
+                Step::Run(_) => item(5, 0, 0, 0, None),
+                Step::Host(_) => continue,
+            });
+        }
+    }
+    items
+}
+
+fn prepare_outside_lock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SUBMIT_PREPARE").is_ok_and(|v| v.trim() == "1"))
+}
+
+static PREPARE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The two asking stages share the same immutable recording inventory
+/// when available. Watch eligibility is evaluated at the time of each ask.
+fn gather_refresh_spans(
+    runs: &[&HostList],
+    prepared: Option<&[CardStepItem]>,
+    spans: &mut FastMap<usize, (usize, usize)>,
+) {
+    let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize| {
+        if !shadow.unwatched() {
+            let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((from, to));
+            *span = (span.0.min(from), span.1.max(to));
+        }
+    };
+    if let Some(items) = prepared {
+        for item in items {
+            if item.kind == 2
+                && let Some(shadow) = &item.shadow
+            {
+                add(shadow, item.from, item.to);
+            }
+        }
+    } else {
+        for list in runs {
+            for step in &list.deferred().copies {
+                if let Step::Refresh(shadow, address, len, _) = step {
+                    add(shadow, *address, address.saturating_add(*len));
+                }
+            }
+        }
+    }
+}
+
+/// Only disjoint read/write ownership can be batched in one card-copy
+/// list. Sets remove repeated linear membership searches without
+/// changing the order of the actual copies.
+fn take_card_copy(
+    reads: &mut FastSet<usize>,
+    writes: &mut FastSet<usize>,
+    from: &[usize],
+    to: usize,
+) -> bool {
+    if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
+        return false;
+    }
+    reads.extend(from.iter().copied());
+    writes.insert(to);
+    true
+}
+
+#[cfg(test)]
+mod submit_prepare_tests {
+    use super::*;
+
+    #[test]
+    fn copy_ownership_preserves_hazards_and_rejections() {
+        let mut reads = FastSet::default();
+        let mut writes = FastSet::default();
+        assert!(take_card_copy(&mut reads, &mut writes, &[1, 2], 3));
+        assert!(take_card_copy(&mut reads, &mut writes, &[1], 4));
+        assert!(!take_card_copy(&mut reads, &mut writes, &[3], 5));
+        assert!(!take_card_copy(&mut reads, &mut writes, &[5], 1));
+        assert!(!take_card_copy(&mut reads, &mut writes, &[8], 8));
+        assert!(!reads.contains(&5));
+        assert!(!writes.contains(&5));
+        assert!(take_card_copy(&mut reads, &mut writes, &[2], 3));
+    }
+}
+
 /// Before a submission sent ahead is checked against the flights: which of
 /// its steps the card can do in queue order instead ([`copy_late`],
 /// [`refresh_late`]); and, with [`fill_late`], counts its fills that meet
 /// a flight's writes now.
-fn plan_card_order(runs: &[&HostList]) {
+fn plan_card_order(runs: &[&HostList], prepared: Option<&[CardStepItem]>) {
     let _zone = larp_tracy::zone!("plan_card_order");
     use std::sync::Arc;
     PLANNED.with(|p| p.borrow_mut().clear());
@@ -5320,36 +5429,14 @@ fn plan_card_order(runs: &[&HostList]) {
         (line.written.clone(), line.by_copy.clone(), owners)
     };
     let any_written = |from: usize, to: usize| touches(&written, from, to);
-    // The steps, one list after another: (list, step address, kind, the
-    // title bytes it touches, the copy it names). Kinds: 0 copy (and its
-    // source second), 1 fill, 2 refresh, 3 other reads, 4 shader writes,
-    // 5 a step that may write title memory anywhere.
-    struct Item {
-        list: usize,
-        at: usize,
-        kind: u8,
-        from: usize,
-        to: usize,
-        src: usize,
-        shadow: Option<Arc<crate::shadow::Shadow>>,
-    }
-    let mut items: Vec<Item> = Vec::new();
-    for (i, list) in runs.iter().enumerate() {
-        for step in &list.deferred().copies {
-            let at = step as *const Step as usize;
-            let item = |kind, from, len, src, shadow| Item { list: i, at, kind, from, to: from + len, src, shadow };
-            items.push(match step {
-                &Step::Copy(dst, src, len, _) => item(0, dst, len, src, None),
-                &Step::Fill(dst, src, len, _) => item(1, src, len, dst, None),
-                Step::Refresh(shadow, address, len, _) => item(2, *address, *len, 0, Some(shadow.clone())),
-                Step::Exact(shadow, address, len, _) => item(3, *address, *len, 0, Some(shadow.clone())),
-                &Step::HostRead(src, len, _) => item(3, src, len, 0, None),
-                Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Some(shadow.clone())),
-                Step::Run(_) => item(5, 0, 0, 0, None),
-                Step::Host(_) => continue,
-            });
+    let collected;
+    let items = match prepared {
+        Some(items) => items,
+        None => {
+            collected = collect_card_steps(runs);
+            &collected
         }
-    }
+    };
     // The ranges each copy's shaders write in this submission (`GpuWrite`
     // steps), by copy, as (list, from, to): asked for each fill and each
     // refresh below, where a search of all the steps cost 1.9% of the
@@ -5386,16 +5473,8 @@ fn plan_card_order(runs: &[&HostList]) {
     let mut plan: FastMap<usize, Planned> = PLANNED.with(|p| std::mem::take(&mut *p.borrow_mut()));
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
-    let mut reads: Vec<usize> = Vec::new();
-    let mut writes: Vec<usize> = Vec::new();
-    fn take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
-        if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
-            return false;
-        }
-        reads.extend(from.iter().copied());
-        writes.push(to);
-        true
-    }
+    let mut reads: FastSet<usize> = FastSet::default();
+    let mut writes: FastSet<usize> = FastSet::default();
     for (n, t) in items.iter().enumerate() {
         match t.kind {
             1 if fill_late() => {
@@ -5491,7 +5570,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         return Err("its copies meet another card copy of the list");
                     }
                     for &to in &tos {
-                        take(&mut reads, &mut writes, &[key(&source)], to);
+                        take_card_copy(&mut reads, &mut writes, &[key(&source)], to);
                     }
                     Ok(Planned::Copy(source, dest, src, len, extra))
                 })();
@@ -5540,7 +5619,7 @@ fn plan_card_order(runs: &[&HostList]) {
                         sources.push(o);
                         pieces.push((source, a, b));
                     }
-                    if !take(&mut reads, &mut writes, &sources, mine) {
+                    if !take_card_copy(&mut reads, &mut writes, &sources, mine) {
                         return Err("its copies meet another card copy of the list");
                     }
                     Ok(Planned::Refresh(pieces))
@@ -6304,6 +6383,10 @@ fn relay_hand_back(back: &[Declared]) {
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
+    if prepare_outside_lock() {
+        let [jobs, prepare_us] = PREPARE_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+        tracing::debug!(jobs, prepare_us, "submission preparation: detached recording inventory outside submission lock");
+    }
     if let Some([hits, misses]) = crate::watch::answer_cache_stats() {
         tracing::debug!(hits, misses, "write-watch journal: per-thread cached answer hits and misses");
     }
@@ -9868,8 +9951,21 @@ impl Host {
         crate::copystat::submission_begins();
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
-        // One submission at a time from preparation to copy-back: snapshots
-        // and the ranges shaders write are per host copy, not per submission.
+        // Only execute_late's detached title lists use this opt-in stage.
+        // Their recording is owned by the caller until flight publication.
+        // The next title thread may collect immutable metadata while the
+        // previous submission is in the driver, before taking the lock.
+        let prepared_steps = if late && !own && prepare_outside_lock() {
+            let started = std::time::Instant::now();
+            let items = collect_card_steps(runs);
+            PREPARE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            PREPARE_STATS[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            Some(items)
+        } else {
+            None
+        };
+        // State-dependent preparation and copy-back remain serialized:
+        // snapshots and declared writes are per host copy, not submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
@@ -9889,18 +9985,7 @@ impl Host {
             };
             epoch.and_then(|epoch| {
                 let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
-                for list in runs {
-                    for step in &list.deferred().copies {
-                        if let Step::Refresh(shadow, address, len, _) = step
-                            && !shadow.unwatched()
-                        {
-                            let end = address.saturating_add(*len);
-                            let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize)
-                                .or_insert((*address, end));
-                            *span = (span.0.min(*address), span.1.max(end));
-                        }
-                    }
-                }
+                gather_refresh_spans(runs, prepared_steps.as_deref(), &mut spans);
                 let job = crate::watch::begin_early_ask(spans.into_values().collect())?;
                 early_epoch = Some(epoch);
                 Some(job)
@@ -9912,7 +9997,7 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         if late {
-            plan_card_order(runs);
+            plan_card_order(runs, prepared_steps.as_deref());
         } else {
             PLANNED.with(|p| p.borrow_mut().clear());
         }
@@ -10031,18 +10116,7 @@ impl Host {
                 let (spans, ranges) = &mut *cell.borrow_mut();
                 spans.reuse();
                 ranges.reuse();
-                for list in runs {
-                    for step in &list.deferred().copies {
-                        if let Step::Refresh(shadow, address, len, _) = step
-                            && !shadow.unwatched()
-                        {
-                            let span = spans
-                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                                .or_insert((*address, *address + *len));
-                            *span = (span.0.min(*address), span.1.max(*address + *len));
-                        }
-                    }
-                }
+                gather_refresh_spans(runs, prepared_steps.as_deref(), spans);
                 // The sources of steps done on the card ([`copy_late`],
                 // [`refresh_late`]): whether the title wrote them under the
                 // flights' writes is told by this asking.
