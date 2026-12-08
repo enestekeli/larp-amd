@@ -65,3 +65,5 @@ jobs:
           cargo test --locked -p larp-gpu --lib answer_cache_tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib ask_coverage_tests
+      - name: Submission copy ownership regression
+        run: cargo test --locked -p larp-gpu --lib submit_prepare_tests
