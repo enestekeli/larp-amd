@@ -147,4 +147,34 @@ mod parallel_cache_tests {
         assert_eq!(converter.0.load(Ordering::Relaxed), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_publisher_final_file_is_accepted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        struct Publisher<'a> {
+            cache: &'a Cache,
+            holder: std::sync::Mutex<Option<std::fs::File>>,
+        }
+        impl Converter for Publisher<'_> {
+            fn id(&self) -> &'static str { "parallel-publisher-test" }
+            fn version(&self) -> u32 { 1 }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                let path = self.cache.path_for(&CacheKey::new(self, input));
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::fs::write(&path, input)?;
+                let handle = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path)?;
+                *self.holder.lock().unwrap() = Some(handle);
+                Ok(input.to_vec())
+            }
+        }
+        let root = std::env::temp_dir().join(format!("larp-parallel-publisher-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = Cache::open(&root).unwrap();
+        let converter = Publisher { cache: &cache, holder: std::sync::Mutex::new(None) };
+        let path = cache.get_or_convert(&converter, b"published").unwrap();
+        drop(converter.holder.lock().unwrap().take());
+        assert_eq!(std::fs::read(path).unwrap(), b"published");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
 }
