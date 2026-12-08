@@ -75,6 +75,62 @@ impl AheadIndex {
     }
 }
 
+/// Mutable containment index for the incremental ask_once loop. Keep
+/// only non-dominated original ranges, with strictly increasing ends.
+/// Never join adjacent ranges: a kernel ask must cover the whole query.
+#[derive(Default)]
+struct AskCoverage(BTreeMap<usize, usize>);
+
+impl AskCoverage {
+    fn holds(&self, first: usize, last: usize) -> bool {
+        self.0.range(..=first).next_back().is_some_and(|(_, &end)| last <= end)
+    }
+
+    fn insert(&mut self, first: usize, last: usize) {
+        if self.holds(first, last) {
+            return;
+        }
+        while let Some((&start, &end)) = self.0.range(first..).next() {
+            if end > last {
+                break;
+            }
+            let _ = self.0.remove(&start);
+        }
+        let _ = self.0.insert(first, last);
+    }
+}
+
+#[cfg(test)]
+mod ask_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn incremental_index_matches_original_containment() {
+        let mut coverage = AskCoverage::default();
+        let mut original = Vec::new();
+        for (a, b) in [(8, 14), (2, 5), (4, 10), (2, 7), (15, 21), (3, 20), (0, 32), (5, 6)] {
+            coverage.insert(a, b);
+            original.push((a, b));
+            for first in 0..34 {
+                for last in first..35 {
+                    assert_eq!(coverage.holds(first, last), original.iter().any(|&(x, y)| x <= first && last <= y));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn never_unions_separate_asks() {
+        let mut coverage = AskCoverage::default();
+        coverage.insert(0, 5);
+        coverage.insert(3, 9);
+        coverage.insert(9, 11);
+        assert!(!coverage.holds(0, 9));
+        assert!(!coverage.holds(8, 10));
+        assert!(coverage.holds(3, 9));
+    }
+}
+
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
@@ -333,6 +389,10 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // such range asked again at each of its 70 flushes (one run: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
+    let mut coverage = AskCoverage::default();
+    for &(first, last) in &j.ahead {
+        coverage.insert(first, last);
+    }
     for &(start, end) in ranges {
         if start >= end {
             continue;
@@ -342,7 +402,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             crate::vmcalls::spared();
             continue;
         }
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
+        if !coverage.holds(first, last) && ask_kernel(j, first, last) {
+            coverage.insert(first, last);
             j.ahead.push((first, last));
         }
     }
@@ -746,7 +807,7 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
 
 /// Bracket mutations even on unwind. No cached answer points into the
 /// journal, and a new cache entry is sampled only under its read lock.
-struct JournalWrite(std::sync::RwLockWriteGuard<'static, Journal>);
+struct JournalWrite(std::sync::RwLockWriteGuard<'static, Journal>, bool);
 
 impl std::ops::Deref for JournalWrite {
     type Target = Journal;
@@ -759,7 +820,9 @@ impl std::ops::DerefMut for JournalWrite {
 
 impl Drop for JournalWrite {
     fn drop(&mut self) {
-        JOURNAL_EPOCH.fetch_add(1, Ordering::Release);
+        if self.1 {
+            JOURNAL_EPOCH.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
@@ -781,8 +844,11 @@ fn journal_write() -> JournalWrite {
         }
     };
     crate::stall::took(1);
-    JOURNAL_EPOCH.fetch_add(1, Ordering::AcqRel);
-    JournalWrite(g)
+    let cached = answer_cache_enabled();
+    if cached {
+        JOURNAL_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    JournalWrite(g, cached)
 }
 
 /// Diagnostics, since the last frame-rate line: the time threads waited
