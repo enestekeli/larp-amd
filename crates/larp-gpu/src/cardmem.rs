@@ -318,19 +318,83 @@ pub(crate) fn placement(bytes: u64) -> Option<Placement> {
     let (Some(f), _) = look_locked(&mut l) else {
         return Some(Placement { reserved: 0, committed: false });
     };
+    let grown = if f.policy.enabled {
+        crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(l.heaps))
+    } else {
+        0
+    };
+    reserve_placement_locked(&mut l, f, grown, bytes)
+        .then(|| Placement { reserved: bytes, committed: false })
+}
+
+/// Called only under LOOK (or a private Look in a test). Admission and the
+/// pending charge are one operation; a competing placement cannot see the
+/// same uncharged budget. Keep the actual allocator call outside LOOK.
+fn reserve_placement_locked(l: &mut Look, f: Figures, grown: u64, bytes: u64) -> bool {
     let limit = if f.policy.enabled { f.policy.placement_limit(f.budget) } else { f.budget / 10 * 8 };
     let already = if f.policy.enabled {
-        let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(l.heaps));
         crate::memory_policy::outstanding(grown, l.placed_since, l.pending_growth.saturating_add(l.pending_place))
     } else {
         l.placed_since.saturating_add(l.pending_place)
     };
     if !crate::memory_policy::can_admit(f.used, already, bytes, limit) {
-        return None;
+        return false;
     }
-    l.pending_place += bytes;
-    Some(Placement { reserved: bytes, committed: false })
+    let Some(pending) = l.pending_place.checked_add(bytes) else { return false };
+    l.pending_place = pending;
+    true
 }
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    fn snapshot() -> Look {
+        Look {
+            frame: 0, at: None, figures: None, heaps: 0, placed_since: 0,
+            pending_growth: 0, pending_place: 0,
+            pressure: crate::memory_policy::Pressure::default(),
+        }
+    }
+
+    #[test]
+    fn competing_placements_cannot_reuse_the_same_sample_headroom() {
+        let look = Mutex::new(snapshot());
+        let figures = Figures { budget: 1000, system: 1000, used: 700, policy: Default::default() };
+        let start = std::sync::Barrier::new(8);
+        let winners = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                start.wait();
+                reserve_placement_locked(&mut look.lock().unwrap(), figures, 0, 100)
+            })).collect();
+            workers.into_iter().filter_map(|w| w.join().ok()).filter(|&won| won).count()
+        });
+        assert_eq!(winners, 1);
+        let mut l = look.into_inner().unwrap();
+        assert_eq!(l.pending_place, 100);
+        // A refresh clears completed charges, not allocations in flight.
+        l.placed_since = 0;
+        assert!(!reserve_placement_locked(&mut l, figures, 0, 1));
+        // Simulate an unsuccessful allocation returning its pending charge.
+        l.pending_place -= 100;
+        assert!(reserve_placement_locked(&mut l, figures, 0, 100));
+    }
+
+    #[test]
+    fn profile_placement_accounts_for_optional_heap_growth() {
+        let mut l = snapshot();
+        let policy = crate::memory_policy::Policy { enabled: true, pressure: Default::default() };
+        let budget = 11u64 << 30;
+        let limit = policy.placement_limit(budget);
+        let figures = Figures { budget, system: budget, used: limit - 100, policy };
+        l.pending_growth = 40;
+        l.placed_since = 10;
+        assert!(reserve_placement_locked(&mut l, figures, 20, 30));
+        assert_eq!(l.pending_place, 30);
+        assert!(!reserve_placement_locked(&mut l, figures, 20, 1));
+    }
+}
+
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
