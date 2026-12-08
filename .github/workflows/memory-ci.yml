@@ -46,3 +46,5 @@ jobs:
           cargo test --locked -p larp-gpu --lib amd_default_worker_cap
       - name: Shader library regressions
         run: cargo test --locked -p larp-shader --lib
+      - name: Allocator idle cache regression
+        run: cargo test --locked -p larp-gpu --lib allocator_cache_tests

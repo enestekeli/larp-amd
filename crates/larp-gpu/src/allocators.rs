@@ -114,7 +114,42 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    // Keep stock behavior unless the memory profile is selected. Only
+    // reset, unleased allocators enter this cache. Drop excess COM objects
+    // outside the global pool lock.
+    let limit = free_limit(crate::memory_policy::enabled(), kind);
+    let excess = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        if free[kind].len() < limit {
+            free[kind].push(pooled);
+            None
+        } else {
+            Some(pooled)
+        }
+    };
+    if excess.is_some() {
+        DISCARDED.fetch_add(1, Relaxed);
+    }
+    drop(excess);
+}
+
+static DISCARDED: AtomicU64 = AtomicU64::new(0);
+
+fn free_limit(profile: bool, kind: usize) -> usize {
+    if !profile { usize::MAX } else if kind == COPY { 16 } else { 64 }
+}
+
+#[cfg(test)]
+mod allocator_cache_tests {
+    use super::*;
+
+    #[test]
+    fn limits_only_idle_allocators_in_opt_in_profile() {
+        assert_eq!(free_limit(false, DIRECT), usize::MAX);
+        assert_eq!(free_limit(false, COPY), usize::MAX);
+        assert_eq!(free_limit(true, DIRECT), 64);
+        assert_eq!(free_limit(true, COPY), 16);
+    }
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -127,7 +162,7 @@ impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
     /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
-        for pooled in self.by_kind.iter_mut().flat_map(std::mem::take) {
+        for pooled in self.by_kind.iter_mut().flat_map(|pool| pool.drain(..)) {
             let mut state = lock(&pooled);
             state.taken = false;
             if state.leases == 0 {
@@ -290,12 +325,13 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free, {} excess reset allocators released; host lists not sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
+        DISCARDED.swap(0, Relaxed),
         skipped as f64 / frames,
     );
 }
