@@ -23,6 +23,8 @@ jobs:
           cargo check --locked -p larp-gpu --features diagnostics
       - name: Memory policy regression tests (no title or physical GPU required)
         run: cargo test --locked -p larp-gpu --lib memory_policy::tests
+      - name: Concurrent card placement admission
+        run: cargo test --locked -p larp-gpu --lib placement_tests
       - name: Mip cache settings regression tests
         run: cargo test --locked -p larp-gpu --lib kept_cap_tests
       - name: Pager stream-budget regression
