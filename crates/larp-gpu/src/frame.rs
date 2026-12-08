@@ -151,7 +151,8 @@ pub(crate) extern "system" fn wait(
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < clock_interval() {
+    let interval = clock_interval();
+    let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -161,7 +162,7 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= clock_interval();
+    let even = origin && even_pacing() && limit >= interval;
     if even {
         // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval after the last one
         // began, or at once if it is late, but never sooner. On the grid a late frame is
@@ -169,7 +170,7 @@ pub(crate) extern "system" fn wait(
         // 33 ms cap), which frame generation shows as a judder.
         let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
+        wait = begun.map_or(Duration::ZERO, |b| (b + interval).saturating_duration_since(now));
     } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -178,17 +179,17 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        if !limit.is_zero() { std::thread::sleep(limit); }
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        if !wait.is_zero() { std::thread::sleep(wait); }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred
             // microseconds over do not add up), moved to now when late.
             let now = Instant::now();
             let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
-            let target = begun.map_or(now, |b| b + clock_interval());
+            let target = begun.map_or(now, |b| b + interval);
             *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
         }
         S_OK

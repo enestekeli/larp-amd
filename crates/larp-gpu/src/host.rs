@@ -4105,16 +4105,22 @@ type Closed = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, std::
 /// A submission's [`Closed`] ranges, from its lists' notes, each once.
 fn closed_ranges(runs: &[&HostList]) -> Vec<Closed> {
     let mut out: Vec<Closed> = Vec::new();
+    let mut index: FastMap<(usize, usize), usize> = FastMap::default();
     for list in runs {
         for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             let range = (*address, *address + *len);
-            match out.iter_mut().find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from)) {
-                Some((_, ranges, _)) => {
+            let key = (std::sync::Arc::as_ptr(copy) as usize, std::sync::Arc::as_ptr(from) as usize);
+            match index.get(&key).copied() {
+                Some(i) => {
+                    let ranges = &mut out[i].1;
                     if !ranges.contains(&range) {
                         ranges.push(range);
                     }
                 }
-                None => out.push((copy.clone(), vec![range], from.clone())),
+                None => {
+                    index.insert(key, out.len());
+                    out.push((copy.clone(), vec![range], from.clone()));
+                }
             }
         }
     }
@@ -6255,15 +6261,21 @@ fn late_line(frames: f64) {
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
+    let mut index: FastMap<usize, usize> = FastMap::default();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
         let range = (address, address + len);
-        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some((_, ranges)) => {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        match index.get(&key).copied() {
+            Some(i) => {
+                let ranges = &mut back[i].1;
                 if !ranges.contains(&range) {
                     ranges.push(range);
                 }
             }
-            None => back.push((shadow.clone(), vec![range])),
+            None => {
+                index.insert(key, back.len());
+                back.push((shadow.clone(), vec![range]));
+            }
         }
     };
     for list in runs {
@@ -9848,29 +9860,21 @@ impl Host {
             };
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
+            let mut backs: Vec<(usize, usize)> = Vec::new();
+            for l in runs {
+                backs.extend(l.deferred().backs.iter()
+                    .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
+                    .map(|&(_, at, [row, rows, pitch])| {
+                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                        (at, at.saturating_add(span))
+                    }));
+            }
             // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            let mut writes = Vec::new();
+            for (l, &group) in runs.iter().zip(&groups_of) {
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                writes.extend(l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -12867,6 +12871,40 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
+/// Bound only the layer's outstanding present-copy lists, not title
+/// submissions or frame generation. Zero explicitly retains stock behavior.
+fn parse_present_ahead_limit(value: Option<&str>, profile: bool) -> Option<usize> {
+    match value.map(str::trim).and_then(|v| v.parse::<usize>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(n.clamp(1, 8)),
+        None if profile => Some(3),
+        None => None,
+    }
+}
+
+fn present_ahead_limit() -> Option<usize> {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    *LIMIT.get_or_init(|| parse_present_ahead_limit(
+        std::env::var("LARP_PRESENT_AHEAD_LIMIT").ok().as_deref(),
+        crate::memory_policy::enabled(),
+    ))
+}
+
+#[cfg(test)]
+mod present_ahead_tests {
+    use super::*;
+
+    #[test]
+    fn present_limit_is_opt_in_and_overrideable() {
+        assert_eq!(parse_present_ahead_limit(None, false), None);
+        assert_eq!(parse_present_ahead_limit(None, true), Some(3));
+        assert_eq!(parse_present_ahead_limit(Some("0"), true), None);
+        assert_eq!(parse_present_ahead_limit(Some("2"), false), Some(2));
+        assert_eq!(parse_present_ahead_limit(Some("99"), true), Some(8));
+        assert_eq!(parse_present_ahead_limit(Some("bad"), true), Some(3));
+    }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -13513,8 +13551,19 @@ impl Host {
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
+                let mut finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
+                if let Some(limit) = present_ahead_limit()
+                    && air >= limit as u64
+                    && let Some(oldest) = p.ahead.iter().map(|(_, flown)| *flown).filter(|&n| n > finished).min()
+                {
+                    // Wait only for the oldest present copy to land, not
+                    // for every queued title submission. The relay never
+                    // takes the presenter or submission lock to land.
+                    relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= oldest);
+                    finished = FINISHED.load(Ordering::Acquire);
+                    air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
+                }
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
                     list.close();
