@@ -1654,6 +1654,8 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        let mut last_warm_sample = Instant::now();
+        let mut last_warm_finished = FINISHED.load(Ordering::Relaxed);
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
@@ -1680,6 +1682,29 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            if last_warm_sample.elapsed() >= Duration::from_secs(15) {
+                let now_finished = FINISHED.load(Ordering::Relaxed);
+                let elapsed = last_warm_sample.elapsed().as_secs_f64();
+                let rate = now_finished.saturating_sub(last_warm_finished) as f64 / elapsed;
+                if waiting > 0 && (hold || AT_PHASES.load(Ordering::Relaxed)) {
+                    let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
+                    tracing::info!(
+                        finished = now_finished,
+                        pending = waiting,
+                        pipelines_per_s = format_args!("{rate:.2}"),
+                        workers = WORKERS.load(Ordering::Relaxed),
+                        busy = BUSY.load(Ordering::Relaxed),
+                        compiled = super::blobs::MADE.load(Ordering::Relaxed),
+                        loaded = super::blobs::LOADED.load(Ordering::Relaxed),
+                        manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
+                        shader_cache_hits,
+                        shader_cache_misses,
+                        "pipeline warmup: progress"
+                    );
+                }
+                last_warm_finished = now_finished;
+                last_warm_sample = Instant::now();
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
@@ -1888,20 +1913,29 @@ impl Queue {
 
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
+    #[cfg(test)]
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_with_policy(worker, false)
+    }
+
+    // Opt-in mixed warmup: three of four worker slots prefer graphics, but
+    // may help compute when no graphics remain. Requested work always wins.
+    fn pop_with_policy(&mut self, worker: usize, mixed: bool) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| {
-                std::iter::from_fn(|| self.queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })?;
+        let take = |list: &mut VecDeque<Arc<Pending>>| {
+            std::iter::from_fn(|| list.pop_front())
+                .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+        };
+        let p = requested.or_else(|| {
+            if mixed && worker % 4 != 0 {
+                take(&mut self.queued).or_else(|| take(&mut self.compute_queued))
+            } else {
+                take(&mut self.compute_queued).or_else(|| take(&mut self.queued))
+            }
+        })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
@@ -1935,10 +1969,20 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+fn mixed_warmup() -> bool {
+    static MIXED: OnceLock<bool> = OnceLock::new();
+    *MIXED.get_or_init(|| {
+        let mixed = std::env::var("LARP_MIXED_WARMUP").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(mixed, "pipeline warmup: mixed scheduling");
+        mixed
+    })
+}
+
 fn next(worker: usize) -> Arc<Pending> {
+    let mixed = mixed_warmup();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
+        if let Some(p) = queue.pop_with_policy(worker, mixed && holding_input()) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -3200,6 +3244,26 @@ mod tests {
         assert_eq!(queue.push(&v2, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn mixed_warmup_prefers_graphics_but_keeps_requested_first_and_falls_back() {
+        let mut queue = Queue::new();
+        let [c1, c2, v1, v2] =
+            [pending("compute", "c1"), pending("compute", "c2"), pending("vertex", "v1"), pending("vertex", "v2")];
+        for p in [&c1, &c2, &v1, &v2] {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        assert_eq!(queue.push(&c2, REQUESTED), Some(false));
+        assert_eq!(queue.pop_with_policy(1, true).unwrap().shaders[0].hash, "c2");
+        assert_eq!(queue.pop_with_policy(1, true).unwrap().shaders[0].hash, "v1");
+        assert_eq!(queue.pop_with_policy(0, true).unwrap().shaders[0].hash, "c1");
+        assert_eq!(queue.pop_with_policy(0, true).unwrap().shaders[0].hash, "v2");
+        assert!(queue.pop_with_policy(1, true).is_none());
+
+        let c3 = pending("compute", "c3");
+        queue.push(&c3, QUEUED);
+        assert_eq!(queue.pop_with_policy(1, true).unwrap().shaders[0].hash, "c3");
     }
 
     #[test]
